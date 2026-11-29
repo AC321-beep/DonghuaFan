@@ -320,14 +320,17 @@ object ReelFrenClient {
         p += "lang=en"
         if (!omitCvParam) p += "cv=$currentApiVersion"
         if (category.isNotEmpty()) p += "category=${query(category)}"
-        val apiOffset = (page - 1) * 20
-        if (apiOffset > 0) p += "offset=$apiOffset"
+        
+        // FIX: The API uses page=x instead of offset=x for pagination. 
+        if (page > 1) p += "page=$page"
+        
         return "${apiBase()}/api/home?${p.joinToString("&")}"
     }
 
-    fun homeHtmlUrl(slug: String, page: Int = 1): String {
+    fun homeHtmlUrl(slug: String, page: Int = 1, category: String = ""): String {
         val p = mutableListOf<String>()
         if (slug.isNotEmpty() && slug != "all_dramas") p += "provider=${query(slug)}"
+        if (category.isNotEmpty()) p += "category=${query(category)}"
         p += "page=$page"
         p += "lang=en"
         return "${ReelFrenConfig.REEL_SITE}/explore?${p.joinToString("&")}"
@@ -355,24 +358,38 @@ object ReelFrenClient {
         return "${ReelFrenConfig.REEL_SITE}/search?${p.joinToString("&")}"
     }
 
-    fun headers(url: String, isApiCall: Boolean = false): Map<String, String> {
+    fun apiHeaders(url: String): Map<String, String> {
         val targetHost = runCatching { URI(url).host }.getOrNull()?.lowercase(Locale.ROOT) ?: ""
         val map = linkedMapOf<String, String>()
+        
         map["User-Agent"] = ReelFrenStore.userAgent(targetHost)
+        map["Accept"] = "application/json"
         map["Accept-Language"] = "en-US,en;q=0.9"
         map["Origin"] = ReelFrenConfig.REEL_SITE
         map["Referer"] = "${ReelFrenConfig.REEL_SITE}/"
+        map["Connection"] = "keep-alive"
+        map["sec-fetch-dest"] = "empty"
+        map["sec-fetch-mode"] = "cors"
+        map["sec-fetch-site"] = "same-site"
 
-        if (isApiCall) {
-            map["Accept"] = "application/json, text/plain, */*"
-        } else {
-            map["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8"
-        }
+        val cookie = ReelFrenStore.cookie(targetHost)
+        if (cookie.isNotBlank()) map["Cookie"] = cookie
+        
+        return map
+    }
 
-        if (targetHost == apiHost || targetHost.contains("reelfren.net")) {
-            val cookie = ReelFrenStore.cookie(targetHost)
-            if (cookie.isNotBlank()) map["Cookie"] = cookie
-        }
+    fun htmlHeaders(url: String): Map<String, String> {
+        val targetHost = runCatching { URI(url).host }.getOrNull()?.lowercase(Locale.ROOT) ?: ""
+        val map = linkedMapOf<String, String>()
+        
+        map["User-Agent"] = ReelFrenStore.userAgent(targetHost)
+        map["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8"
+        map["Accept-Language"] = "en-US,en;q=0.9"
+        map["Referer"] = "${ReelFrenConfig.REEL_SITE}/"
+
+        val cookie = ReelFrenStore.cookie(targetHost)
+        if (cookie.isNotBlank()) map["Cookie"] = cookie
+        
         return map
     }
 
@@ -384,12 +401,10 @@ object ReelFrenClient {
         map["Accept"] = "*/*"
         map["Connection"] = "keep-alive"
 
-        // FIX FOR 403: Aliyun OSS CORS rejects requests if Origin is sent but not explicitly allowed.
-        // A standard HTML <video> tag DOES NOT send Origin unless crossorigin="anonymous" is explicitly set.
-        // Because ReelFren's <video> tags omit crossorigin, we MUST omit Origin here, but KEEP Referer.
-        if (targetHost.contains("aliyuncs.com") || targetHost.contains("tiktokcdn.com") || targetHost.contains("amazonaws.com")) {
-            map["Referer"] = "${ReelFrenConfig.REEL_SITE}/"
-            return map
+        // FIX: The website explicitly uses <meta name="referrer" content="no-referrer">.
+        // The browser natively sends NO Referer and NO Origin to the video CDN. We must mimic this completely to bypass 403s.
+        if (targetHost.contains("aliyuncs.com") || targetHost.contains("tiktokcdn.com") || targetHost.contains("amazonaws.com") || targetHost.contains("melolo")) {
+            return map // Explicitly return empty headers (NO Origin, NO Referer)
         }
 
         map["Origin"] = ReelFrenConfig.REEL_SITE
@@ -424,11 +439,12 @@ object ReelFrenClient {
     class FetchResult(val code: Int, val text: String, val errorMsg: String = "")
 
     private suspend fun executeWithRetry(url: String, isApiCall: Boolean): FetchResult {
+        val reqHeaders = if (isApiCall) apiHeaders(url) else htmlHeaders(url)
         return try {
-            var r = spoofedApp.get(url, headers = headers(url, isApiCall), timeout = 25L)
+            var r = spoofedApp.get(url, headers = reqHeaders, timeout = 25L)
             if (r.code in 502..504) {
                 delay((300L..600L).random())
-                r = spoofedApp.get(url, headers = headers(url, isApiCall), timeout = 25L)
+                r = spoofedApp.get(url, headers = reqHeaders, timeout = 25L)
             }
             FetchResult(r.code, r.text)
         } catch (ce: CancellationException) {
@@ -443,8 +459,9 @@ object ReelFrenClient {
         val isReelFrenHost = targetHost == apiHost || targetHost.contains("reelfren.net")
 
         if (!isReelFrenHost) {
+            val reqHeaders = if (isApiCall) apiHeaders(url) else htmlHeaders(url)
             return try { 
-                val r = spoofedApp.get(url, headers = headers(url, false), timeout = 25L)
+                val r = spoofedApp.get(url, headers = reqHeaders, timeout = 25L)
                 FetchResult(r.code, r.text)
             } catch (ce: CancellationException) { throw ce } catch (e: Exception) { FetchResult(0, "", e.message ?: "") }
         }
@@ -491,9 +508,8 @@ object ReelFrenClient {
         return res.text
     }
 
-    // --- HOME TRACKING ---
     suspend fun home(slug: String, page: Int = 1, category: String = ""): List<HomeItem> {
-        ReelFrenLog.d("Client.home", "Step 1: API - Attempting API fetch for slug=$slug, page=$page")
+        ReelFrenLog.d("Client.home", "Step 1: API - Attempting API fetch for slug=$slug, page=$page, category=$category")
         val rawResponse = get(homeUrl(slug, category, page), isApiCall = true)
         val apiItems = rawResponse?.let(ReelFrenParse::homeItems).orEmpty()
         
@@ -503,7 +519,8 @@ object ReelFrenClient {
         }
 
         ReelFrenLog.d("Client.home", "Step 2: HTML Fallback - API failed/empty. Attempting HTML fetch for slug=$slug, page=$page")
-        val htmlStr = get(homeHtmlUrl(slug, page), isApiCall = false)
+        
+        val htmlStr = get(homeHtmlUrl(slug, page, category), isApiCall = false)
         if (htmlStr.isNullOrEmpty()) {
             ReelFrenLog.d("Client.home", "Step 2: HTML Fallback FAILED - HTML response is empty.")
             return emptyList()
@@ -514,7 +531,6 @@ object ReelFrenClient {
         return htmlItems
     }
 
-    // --- SEARCH TRACKING ---
     suspend fun search(slug: String, term: String): List<HomeItem> {
         ReelFrenLog.d("Client.search", "Step 1: API - Attempting API search for term='$term'")
         val jsonStr = get(searchUrl(slug, term), isApiCall = true)
@@ -537,7 +553,6 @@ object ReelFrenClient {
         return htmlItems
     }
 
-    // --- DETAIL TRACKING ---
     suspend fun detail(slug: String, id: String): DetailInfo? {
         ReelFrenLog.d("Client.detail", "Step 1: API - Attempting API fetch for id=$id")
         val apiUrl = detailUrl(slug, id)
@@ -613,7 +628,6 @@ object ReelFrenClient {
             }
         }
 
-        // --- NEW HTML FALLBACK FOR PLAYBACK ---
         ReelFrenLog.d("Client.playback", "Step 2: HTML Fallback - API playback failed/empty. Attempting HTML fetch for ep=$ep")
         val htmlUrl = ReelFrenUrl.episode(slug, id, ep)
         val htmlRes = getDetailed(htmlUrl, isApiCall = false)
@@ -659,7 +673,6 @@ object ReelFrenParse {
     private val chipEpRegex = Regex("""(\d+)(?:<!-- -->)?\s*Episode""", RegexOption.IGNORE_CASE)
     private val nextJsEpCountRegex = Regex(""""episodes"\s*:\s*(\d+)""")
     private val totalEpCountRegex = Regex(""""totalEpisodes"\s*:\s*(\d+)""")
-    private val videoSrcRegex = Regex("""<video[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
 
     private fun clean(o: JSONObject, vararg keys: String): String {
         for (key in keys) {
@@ -808,17 +821,22 @@ object ReelFrenParse {
     fun playbackHtml(htmlBody: String, requestedServerId: Int, epNumber: Int): PlaybackInfo? {
         if (htmlBody.isBlank()) return null
         
-        val match = videoSrcRegex.find(htmlBody) ?: return null
-        val rawSrc = match.groupValues[1]
-        val videoUrl = rawSrc.replace("&amp;", "&")
+        val nextJsPayload = htmlBody.substringAfter("__PAGE__?", "").substringBefore("}]}]", "")
+        if (nextJsPayload.isEmpty()) return null
+
+        val unescaped = unescapeNextPayload(nextJsPayload) + "}"
+        val obj = runCatching { JSONObject(unescaped) }.getOrNull() ?: return null
         
+        val videoUrl = clean(obj, "videoUrl", "url", "streamUrl", "playUrl", "m3u8", "src")
         if (videoUrl.isBlank()) return null
+        
+        val absVideoUrl = ReelFrenClient.absUrl(videoUrl)
         
         val qualities = listOf(
             QualityEntry(
                 label = "Auto",
-                url = videoUrl,
-                format = ReelFrenQuality.inferFormat(videoUrl)
+                url = absVideoUrl,
+                format = ReelFrenQuality.inferFormat(absVideoUrl)
             )
         )
         
