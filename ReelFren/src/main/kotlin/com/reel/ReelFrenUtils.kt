@@ -380,12 +380,16 @@ object ReelFrenClient {
         val targetHost = runCatching { URI(url).host }.getOrNull()?.lowercase(Locale.ROOT) ?: ""
         val map = linkedMapOf<String, String>()
         
-        map["User-Agent"] = ReelFrenStore.userAgent(targetHost)
+        map["User-Agent"] = GLOBAL_MOBILE_UA 
         map["Accept"] = "*/*"
         map["Connection"] = "keep-alive"
+
+        if (targetHost.contains("tiktokcdn.com") || targetHost.contains("amazonaws.com")) {
+            return map
+        }
+
         map["Origin"] = ReelFrenConfig.REEL_SITE
         map["Referer"] = "${ReelFrenConfig.REEL_SITE}/"
-        
         return map
     }
 
@@ -483,85 +487,108 @@ object ReelFrenClient {
         return res.text
     }
 
+    // --- HOME TRACKING ---
     suspend fun home(slug: String, page: Int = 1, category: String = ""): List<HomeItem> {
+        ReelFrenLog.d("Client.home", "Step 1: API - Attempting API fetch for slug=$slug, page=$page")
         val rawResponse = get(homeUrl(slug, category, page), isApiCall = true)
         val apiItems = rawResponse?.let(ReelFrenParse::homeItems).orEmpty()
         
-        if (apiItems.isNotEmpty() || category.isNotEmpty()) return apiItems
+        if (apiItems.isNotEmpty() || category.isNotEmpty()) {
+            ReelFrenLog.d("Client.home", "Step 1: API SUCCESS - Returned ${apiItems.size} items.")
+            return apiItems
+        }
 
-        ReelFrenLog.d("Client.home", "API empty/failed for $slug on page $page. Falling back to HTML.")
+        ReelFrenLog.d("Client.home", "Step 2: HTML Fallback - API failed/empty. Attempting HTML fetch for slug=$slug, page=$page")
         val htmlStr = get(homeHtmlUrl(slug, page), isApiCall = false)
-        if (htmlStr.isNullOrEmpty()) return emptyList()
-        return ReelFrenParse.homeHtml(htmlStr, slug)
+        if (htmlStr.isNullOrEmpty()) {
+            ReelFrenLog.d("Client.home", "Step 2: HTML Fallback FAILED - HTML response is empty.")
+            return emptyList()
+        }
+        
+        val htmlItems = ReelFrenParse.homeHtml(htmlStr, slug)
+        ReelFrenLog.d("Client.home", "Step 2: HTML Fallback SUCCESS - Returned ${htmlItems.size} items.")
+        return htmlItems
     }
 
+    // --- SEARCH TRACKING ---
     suspend fun search(slug: String, term: String): List<HomeItem> {
+        ReelFrenLog.d("Client.search", "Step 1: API - Attempting API search for term='$term'")
         val jsonStr = get(searchUrl(slug, term), isApiCall = true)
         val apiItems = jsonStr?.let(ReelFrenParse::homeItems).orEmpty()
         
-        if (apiItems.isNotEmpty()) return apiItems
+        if (apiItems.isNotEmpty()) {
+            ReelFrenLog.d("Client.search", "Step 1: API SUCCESS - Returned ${apiItems.size} items.")
+            return apiItems
+        }
 
-        ReelFrenLog.d("Client.search", "API search empty/failed. Falling back to HTML.")
+        ReelFrenLog.d("Client.search", "Step 2: HTML Fallback - API search failed/empty. Attempting HTML fetch.")
         val htmlStr = get(searchHtmlUrl(slug, term), isApiCall = false)
-        if (htmlStr.isNullOrEmpty()) return emptyList()
-        return ReelFrenParse.searchHtml(htmlStr, slug, term)
+        if (htmlStr.isNullOrEmpty()) {
+            ReelFrenLog.d("Client.search", "Step 2: HTML Fallback FAILED - HTML response is empty.")
+            return emptyList()
+        }
+        
+        val htmlItems = ReelFrenParse.searchHtml(htmlStr, slug, term)
+        ReelFrenLog.d("Client.search", "Step 2: HTML Fallback SUCCESS - Returned ${htmlItems.size} items.")
+        return htmlItems
     }
 
+    // --- DETAIL TRACKING ---
     suspend fun detail(slug: String, id: String): DetailInfo? {
+        ReelFrenLog.d("Client.detail", "Step 1: API - Attempting API fetch for id=$id")
         val apiUrl = detailUrl(slug, id)
-        ReelFrenLog.d("Client.detail", "Attempting API Detail: $apiUrl")
-        
         val apiRes = getDetailed(apiUrl, isApiCall = true)
-        ReelFrenLog.d("Client.detail", "API Detail Response - Code: ${apiRes.code}, Size: ${apiRes.text.length}, Error: ${apiRes.errorMsg}")
+        ReelFrenLog.d("Client.detail", "API Response - Code: ${apiRes.code}, Size: ${apiRes.text.length}, Error: ${apiRes.errorMsg}")
         
         var parsed = apiRes.text.takeIf { it.isNotEmpty() }?.let { ReelFrenParse.detail(it) }
 
-        if (parsed != null) {
-            ReelFrenLog.d("Client.detail", "API Parse Result - Title: '${parsed.title}', Episodes: ${parsed.episodes}")
+        if (parsed != null && parsed.title.isNotEmpty() && parsed.episodes > 0) {
+            ReelFrenLog.d("Client.detail", "Step 1: API SUCCESS - Parsed Title: '${parsed.title}', Episodes: ${parsed.episodes}")
+            return parsed
         }
 
-        if (parsed == null || parsed.title.isEmpty() || parsed.episodes == 0) {
-            ReelFrenLog.d("Client.detail", "API detail failed/empty. Falling back to HTML.")
-            val htmlUrl = detailHtmlUrl(slug, id)
-            
-            val htmlRes = getDetailed(htmlUrl, isApiCall = false)
-            ReelFrenLog.d("Client.detail", "HTML Detail Response - Code: ${htmlRes.code}, Size: ${htmlRes.text.length}, Error: ${htmlRes.errorMsg}")
-            
-            val htmlStr = htmlRes.text
-            val is404 = htmlStr.isEmpty() || htmlStr.contains("404 Not Found", ignoreCase = true) || htmlRes.code == 404
-            
-            if (!is404) {
-                parsed = ReelFrenParse.detailHtml(htmlStr, slug, id)
-                if (parsed != null) ReelFrenLog.d("Client.detail", "HTML Parse Result - Title: '${parsed.title}', Episodes: ${parsed.episodes}")
+        ReelFrenLog.d("Client.detail", "Step 2: HTML Fallback - API detail failed/empty. Attempting HTML fetch for id=$id")
+        val htmlUrl = detailHtmlUrl(slug, id)
+        val htmlRes = getDetailed(htmlUrl, isApiCall = false)
+        ReelFrenLog.d("Client.detail", "HTML Detail Response - Code: ${htmlRes.code}, Size: ${htmlRes.text.length}, Error: ${htmlRes.errorMsg}")
+        
+        val htmlStr = htmlRes.text
+        val is404 = htmlStr.isEmpty() || htmlStr.contains("404 Not Found", ignoreCase = true) || htmlRes.code == 404
+        
+        if (!is404) {
+            parsed = ReelFrenParse.detailHtml(htmlStr, slug, id)
+            if (parsed != null && parsed.title.isNotEmpty() && parsed.episodes > 0) {
+                ReelFrenLog.d("Client.detail", "Step 2: HTML Fallback SUCCESS - Parsed Title: '${parsed.title}', Episodes: ${parsed.episodes}")
+                return parsed
             } else {
-                ReelFrenLog.d("Client.detail", "HTML Detail returned 404.")
+                ReelFrenLog.d("Client.detail", "Step 2: HTML Fallback FAILED - Parser returned null or incomplete data.")
             }
+        } else {
+            ReelFrenLog.d("Client.detail", "Step 2: HTML Fallback FAILED - Site returned 404 Not Found.")
+        }
 
-            if (parsed == null || parsed.title.isEmpty() || parsed.episodes == 0) {
-                ReelFrenLog.d("Client.detail", "HTML detail failed. Attempting search fallback for ID: $id")
-                val searchResults = search(slug, id)
-                val match = searchResults.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: searchResults.firstOrNull()
+        ReelFrenLog.d("Client.detail", "Step 3: Search Fallback - HTML detail failed. Attempting search fetch for id=$id")
+        val searchResults = search(slug, id)
+        val match = searchResults.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: searchResults.firstOrNull()
 
-                if (match != null) {
-                    ReelFrenLog.d("Client.detail", "Search Match Found - Title: '${match.title}', Episodes: ${match.episodes}")
-                    val epCount = if (match.episodes > 0) match.episodes else 80
-                    val videos = (1..epCount).map { epNum -> 
-                        VideoEntry(episode = epNum, duration = 0, vid = "ep_$epNum", available = true) 
-                    }
-                    
-                    parsed = DetailInfo(
-                        id = match.id,
-                        provider = match.provider.ifEmpty { slug },
-                        title = match.title,
-                        cover = match.cover,
-                        intro = match.intro,
-                        episodes = maxOf(epCount, videos.size),
-                        videos = videos
-                    )
-                } else {
-                    ReelFrenLog.d("Client.detail", "Search Fallback Found No Matches.")
-                }
+        if (match != null) {
+            ReelFrenLog.d("Client.detail", "Step 3: Search Fallback SUCCESS - Match Found: '${match.title}', Episodes: ${match.episodes}")
+            val epCount = if (match.episodes > 0) match.episodes else 80
+            val videos = (1..epCount).map { epNum -> 
+                VideoEntry(episode = epNum, duration = 0, vid = "ep_$epNum", available = true) 
             }
+            
+            parsed = DetailInfo(
+                id = match.id,
+                provider = match.provider.ifEmpty { slug },
+                title = match.title,
+                cover = match.cover,
+                intro = match.intro,
+                episodes = maxOf(epCount, videos.size),
+                videos = videos
+            )
+        } else {
+            ReelFrenLog.d("Client.detail", "Step 3: Search Fallback FAILED - No Matches Found.")
         }
         return parsed
     }
@@ -630,36 +657,6 @@ object ReelFrenParse {
             }
         }
         return null
-    }
-
-    fun homeItems(body: String): List<HomeItem> {
-        if (body.isBlank()) return emptyList()
-        val root = runCatching { JSONObject(body) }.getOrNull() ?: return emptyList()
-
-        val dataObj = root.optJSONObject("data")
-        var arr = root.optJSONArray("data")
-            ?: dataObj?.optJSONArray("items")
-            ?: dataObj?.optJSONArray("list")
-            ?: dataObj?.optJSONArray("results")
-            ?: root.optJSONArray("items")
-            ?: root.optJSONArray("list")
-            ?: root.optJSONArray("results")
-
-        if (arr == null) {
-            arr = findArrayRecursively(root, "data", "items", "list", "results") ?: return emptyList()
-        }
-
-        return (0 until arr.length()).mapNotNull { i ->
-            val o = arr.optJSONObject(i) ?: return@mapNotNull null
-            val id = clean(o, "id").ifEmpty { clean(o, "dramaId") }
-            val title = clean(o, "title").ifEmpty { clean(o, "name") }
-
-            if (id.isEmpty() || title.isEmpty()) null
-            else {
-                val epCount = o.optInt("episodes").takeIf { it > 0 } ?: o.optInt("totalEpisodes").takeIf { it > 0 } ?: o.optInt("episodeCount").takeIf { it > 0 } ?: 0
-                HomeItem(id = id, provider = clean(o, "provider"), title = title, cover = ReelFrenClient.absUrl(clean(o, "cover").ifEmpty { clean(o, "poster") }), intro = clean(o, "intro"), episodes = epCount)
-            }
-        }
     }
 
     fun detail(body: String): DetailInfo? {
@@ -774,7 +771,6 @@ object ReelFrenParse {
             }
         }
 
-        // RE-ADDED: Strict Drama ID matching (no more wildcard fallbacks based solely on videos.size)
         val bestNextJs = parsedCandidates.firstOrNull { it.id.equals(fallbackId, ignoreCase = true) }
 
         if (bestNextJs != null) {
@@ -835,7 +831,7 @@ object ReelFrenParse {
         )
     }
 
-    fun homeHtml(htmlBody: String, requestedSlug: String): List<HomeItem> {
+    private fun extractItemsFromHtml(htmlBody: String, requestedSlug: String): List<HomeItem> {
         if (htmlBody.isBlank()) return emptyList()
         val unescapedBody = unescapeNextPayload(htmlBody)
         val results = mutableListOf<HomeItem>()
@@ -850,46 +846,35 @@ object ReelFrenParse {
 
             if (id.isNotEmpty() && title.isNotEmpty() && !title.equals("ReelFren", ignoreCase = true)) {
                 val epCount = o.optInt("episodes").takeIf { it > 0 } ?: o.optInt("totalEpisodes").takeIf { it > 0 } ?: o.optInt("episodeCount").takeIf { it > 0 } ?: 0
-                results += HomeItem(id = id, provider = provider.ifEmpty { requestedSlug }, title = title, cover = ReelFrenClient.absUrl(clean(o, "cover").ifEmpty { clean(o, "poster") }), intro = clean(o, "intro"), episodes = epCount)
+                results += HomeItem(
+                    id = id,
+                    provider = provider.ifEmpty { requestedSlug },
+                    title = title,
+                    cover = ReelFrenClient.absUrl(clean(o, "cover").ifEmpty { clean(o, "poster") }),
+                    intro = clean(o, "intro"),
+                    episodes = epCount
+                )
             }
         }
         return results.distinctBy { it.id }
     }
 
+    fun homeHtml(htmlBody: String, requestedSlug: String): List<HomeItem> {
+        return extractItemsFromHtml(htmlBody, requestedSlug)
+    }
+
     fun searchHtml(htmlBody: String, requestedSlug: String, query: String): List<HomeItem> {
-        if (htmlBody.isBlank()) return emptyList()
-        val results = mutableListOf<HomeItem>()
-        val unescapedBody = unescapeNextPayload(htmlBody)
-
-        for (match in itemPatternRegex.findAll(unescapedBody)) {
-            val o = runCatching { JSONObject(match.value) }.getOrNull() ?: continue
-            val id = clean(o, "id").ifEmpty { clean(o, "dramaId") }
-            val title = clean(o, "title").ifEmpty { clean(o, "name") }
-            val provider = clean(o, "provider")
-
-            if (requestedSlug.isNotEmpty() && requestedSlug != "all_dramas" && provider.isNotEmpty() && provider != requestedSlug) continue
-
-            if (id.isNotEmpty() && title.isNotEmpty() && !title.equals("ReelFren", ignoreCase = true)) {
-                val epCount = o.optInt("episodes").takeIf { it > 0 } ?: o.optInt("totalEpisodes").takeIf { it > 0 } ?: o.optInt("episodeCount").takeIf { it > 0 } ?: 0
-                results.add(HomeItem(id = id, provider = provider.ifEmpty { requestedSlug }, title = title, cover = ReelFrenClient.absUrl(clean(o, "cover").ifEmpty { clean(o, "poster") }), intro = clean(o, "intro"), episodes = epCount))
-            }
-        }
-
+        val results = extractItemsFromHtml(htmlBody, requestedSlug)
         val cleanQuery = query.trim().lowercase(Locale.ROOT)
+        
+        if (cleanQuery.isEmpty()) return results
+
         val tokens = cleanQuery.split("\\s+".toRegex()).filter { it.length > 2 }
 
-        val filteredResults = results.filter { item ->
-            if (cleanQuery.isEmpty()) return@filter true
+        return results.filter { item ->
             val lowerTitle = item.title.lowercase(Locale.ROOT)
-            if (lowerTitle.contains(cleanQuery)) return@filter true
-            if (tokens.isNotEmpty() && tokens.any { lowerTitle.contains(it) }) return@filter true
-            false
+            lowerTitle.contains(cleanQuery) || (tokens.isNotEmpty() && tokens.any { lowerTitle.contains(it) })
         }
-
-        if (filteredResults.isNotEmpty()) {
-            return filteredResults.distinctBy { it.id }
-        }
-        return emptyList()
     }
 
     private fun extractAllJsonObjectsForKey(source: String, key: String): List<String> {
