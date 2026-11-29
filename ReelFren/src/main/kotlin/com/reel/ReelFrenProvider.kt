@@ -22,9 +22,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeout
 import java.util.Locale
@@ -48,17 +46,9 @@ class ReelFrenProvider : MainAPI() {
 
         private val bgSearchScope = CoroutineScope(Dispatchers.IO)
         private val homeSemaphore = Semaphore(4)
-        private const val PAGE_SIZE = 20
-        private const val DIRECT_MODE_THRESHOLD = 5
-
-        private val seenIdsBySlug = ConcurrentHashMap<String, MutableSet<String>>()
         
-        // Omni-Fetch Cache
-        private val omniMutex = Mutex()
-        private var omniCache: Map<String, List<HomeItem>> = emptyMap()
-        private var masterCacheList: List<HomeItem> = emptyList()
-        private var omniCacheTime: Long = 0L
-        private const val OMNI_EXPIRY_MS = 5 * 60 * 1000L
+        // Single source of truth for deduplication per provider
+        private val seenIdsBySlug = ConcurrentHashMap<String, MutableSet<String>>()
     }
 
     override val mainPage
@@ -70,7 +60,6 @@ class ReelFrenProvider : MainAPI() {
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse? {
         val slug = request.data
         val isPageOne = page <= 1
-        val useDirectMode = ReelFrenStore.enabledProviders().size <= DIRECT_MODE_THRESHOLD
 
         if (isPageOne) {
             seenIdsBySlug.remove(slug)
@@ -78,47 +67,16 @@ class ReelFrenProvider : MainAPI() {
 
         val seenSet = seenIdsBySlug.computeIfAbsent(slug) { ConcurrentHashMap.newKeySet() }
 
-        if (useDirectMode) {
-            val items = homeSemaphore.withPermit {
-                if (isPageOne) delay((80L..220L).random())
-                ReelFrenClient.home(slug, page)
-            }
-            if (items.isEmpty()) return newHomePageResponse(request.name, emptyList(), hasNext = false)
-            
-            val freshItems = items.filter { seenSet.add(it.id) }
-            return mapToHomePageResponse(request.name, slug, freshItems, hasNext = freshItems.isNotEmpty())
-        }
-
-        // Omni-Cache for Page 1
-        if (isPageOne) {
-            val now = System.currentTimeMillis()
-            omniMutex.withLock {
-                if (now - omniCacheTime > OMNI_EXPIRY_MS || omniCache.isEmpty()) {
-                    val masterList = ReelFrenClient.home("all_dramas", page = 1)
-                    if (masterList.isNotEmpty()) {
-                        omniCache = masterList.groupBy { it.provider.lowercase(Locale.ROOT) }
-                        masterCacheList = masterList
-                        omniCacheTime = now
-                    }
-                }
-            }
-
-            val ramList = if (slug == "all_dramas") masterCacheList else omniCache[slug.lowercase(Locale.ROOT)].orEmpty()
-            if (ramList.isNotEmpty()) {
-                val freshItems = ramList.filter { seenSet.add(it.id) }
-                return mapToHomePageResponse(request.name, slug, freshItems, hasNext = true)
-            }
-        }
-
-        val networkItems = homeSemaphore.withPermit {
+        val items = homeSemaphore.withPermit {
+            if (isPageOne) delay((60L..180L).random())
             ReelFrenClient.home(slug, page)
         }
-        
-        if (networkItems.isEmpty()) {
+
+        if (items.isEmpty()) {
             return newHomePageResponse(request.name, emptyList(), hasNext = false)
         }
-        
-        val freshItems = networkItems.filter { seenSet.add(it.id) }
+
+        val freshItems = items.filter { seenSet.add(it.id) }
         return mapToHomePageResponse(request.name, slug, freshItems, hasNext = freshItems.isNotEmpty())
     }
 
@@ -267,7 +225,6 @@ class ReelFrenProvider : MainAPI() {
                                 source = name,
                                 name = "Server $serverId",
                                 url = qUrl,
-                                // FIX: Dynamically read Referer from headers map to respect Aliyun blocking
                                 referer = headers["Referer"] ?: "",
                                 quality = ReelFrenQuality.of(q.label),
                                 type = ReelFrenQuality.linkType(qUrl, q.format),
