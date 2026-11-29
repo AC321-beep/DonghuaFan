@@ -380,12 +380,20 @@ object ReelFrenClient {
         val targetHost = runCatching { URI(url).host }.getOrNull()?.lowercase(Locale.ROOT) ?: ""
         val map = linkedMapOf<String, String>()
         
-        map["User-Agent"] = GLOBAL_MOBILE_UA 
+        map["User-Agent"] = ReelFrenStore.userAgent(targetHost)
         map["Accept"] = "*/*"
         map["Connection"] = "keep-alive"
+
+        // FIX FOR 403: Aliyun OSS CORS rejects requests if Origin is sent but not explicitly allowed.
+        // A standard HTML <video> tag DOES NOT send Origin unless crossorigin="anonymous" is explicitly set.
+        // Because ReelFren's <video> tags omit crossorigin, we MUST omit Origin here, but KEEP Referer.
+        if (targetHost.contains("aliyuncs.com") || targetHost.contains("tiktokcdn.com") || targetHost.contains("amazonaws.com")) {
+            map["Referer"] = "${ReelFrenConfig.REEL_SITE}/"
+            return map
+        }
+
         map["Origin"] = ReelFrenConfig.REEL_SITE
         map["Referer"] = "${ReelFrenConfig.REEL_SITE}/"
-        
         return map
     }
 
@@ -590,14 +598,36 @@ object ReelFrenClient {
     }
 
     suspend fun playback(slug: String, id: String, ep: Int, serverId: Int): PlaybackInfo? {
+        ReelFrenLog.d("Client.playback", "Step 1: API - Attempting API playback for slug=$slug, ep=$ep, server=$serverId")
         val url = videoUrl(slug, id, ep, serverId)
         val res = getDetailed(url, isApiCall = true)
+        
         val preview = if (res.text.length <= 140) res.text else "${res.text.take(140)}..."
-        ReelFrenLog.d("Client.playback", "server=$serverId code=${res.code} size=${res.text.length} err=${res.errorMsg} body=$preview")
-        if (res.text.isEmpty()) return null
-        val info = ReelFrenParse.playback(res.text, serverId)
-        ReelFrenLog.d("Client.playback", "server=$serverId parsedQualities=${info?.qualities?.size ?: 0}")
-        return info
+        ReelFrenLog.d("Client.playback", "API Playback Response - server=$serverId code=${res.code} size=${res.text.length} err=${res.errorMsg} body=$preview")
+        
+        if (res.code == 200 && res.text.isNotEmpty()) {
+            val info = ReelFrenParse.playback(res.text, serverId)
+            if (info != null && info.qualities.isNotEmpty()) {
+                ReelFrenLog.d("Client.playback", "Step 1: API SUCCESS - server=$serverId parsedQualities=${info.qualities.size}")
+                return info
+            }
+        }
+
+        // --- NEW HTML FALLBACK FOR PLAYBACK ---
+        ReelFrenLog.d("Client.playback", "Step 2: HTML Fallback - API playback failed/empty. Attempting HTML fetch for ep=$ep")
+        val htmlUrl = ReelFrenUrl.episode(slug, id, ep)
+        val htmlRes = getDetailed(htmlUrl, isApiCall = false)
+        
+        if (htmlRes.code == 200 && htmlRes.text.isNotEmpty()) {
+            val info = ReelFrenParse.playbackHtml(htmlRes.text, serverId, ep)
+            if (info != null && info.qualities.isNotEmpty()) {
+                ReelFrenLog.d("Client.playback", "Step 2: HTML Fallback SUCCESS - server=$serverId parsedQualities=${info.qualities.size}")
+                return info
+            }
+        }
+        
+        ReelFrenLog.d("Client.playback", "Step 2: HTML Fallback FAILED - No video found in HTML for ep=$ep.")
+        return null
     }
 
     fun absUrl(value: String): String {
@@ -629,6 +659,7 @@ object ReelFrenParse {
     private val chipEpRegex = Regex("""(\d+)(?:<!-- -->)?\s*Episode""", RegexOption.IGNORE_CASE)
     private val nextJsEpCountRegex = Regex(""""episodes"\s*:\s*(\d+)""")
     private val totalEpCountRegex = Regex(""""totalEpisodes"\s*:\s*(\d+)""")
+    private val videoSrcRegex = Regex("""<video[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
 
     private fun clean(o: JSONObject, vararg keys: String): String {
         for (key in keys) {
@@ -655,7 +686,6 @@ object ReelFrenParse {
         return null
     }
 
-    // --- RESTORED JSON API HOME/SEARCH PARSER ---
     fun homeItems(body: String): List<HomeItem> {
         if (body.isBlank()) return emptyList()
         val root = runCatching { JSONObject(body) }.getOrNull() ?: return emptyList()
@@ -774,6 +804,34 @@ object ReelFrenParse {
     }
 
     // --- HTML FALLBACK PARSERS ---
+
+    fun playbackHtml(htmlBody: String, requestedServerId: Int, epNumber: Int): PlaybackInfo? {
+        if (htmlBody.isBlank()) return null
+        
+        val match = videoSrcRegex.find(htmlBody) ?: return null
+        val rawSrc = match.groupValues[1]
+        val videoUrl = rawSrc.replace("&amp;", "&")
+        
+        if (videoUrl.isBlank()) return null
+        
+        val qualities = listOf(
+            QualityEntry(
+                label = "Auto",
+                url = videoUrl,
+                format = ReelFrenQuality.inferFormat(videoUrl)
+            )
+        )
+        
+        return PlaybackInfo(
+            title = "Episode $epNumber",
+            episodeNumber = epNumber,
+            totalEpisodes = epNumber,
+            locked = false,
+            qualities = qualities,
+            subtitles = emptyList(),
+            server = requestedServerId.toString()
+        )
+    }
 
     fun detailHtml(htmlBody: String, fallbackSlug: String, fallbackId: String): DetailInfo? {
         if (htmlBody.isBlank()) return null
