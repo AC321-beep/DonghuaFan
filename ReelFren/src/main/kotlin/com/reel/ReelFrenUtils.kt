@@ -7,7 +7,6 @@ import android.util.Log
 import android.webkit.CookieManager
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.app
-import com.lagradost.cloudstream3.newSubtitleFile
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -320,11 +319,8 @@ object ReelFrenClient {
         p += "lang=en"
         if (!omitCvParam) p += "cv=$currentApiVersion"
         if (category.isNotEmpty()) p += "category=${query(category)}"
-        
-        // DISTINCT LOGIC 1: API requires item offset (0, 20, 40...)
         val apiOffset = (page - 1) * 20
         if (apiOffset > 0) p += "offset=$apiOffset"
-        
         return "${apiBase()}/api/home?${p.joinToString("&")}"
     }
 
@@ -332,11 +328,8 @@ object ReelFrenClient {
         val p = mutableListOf<String>()
         if (slug.isNotEmpty() && slug != "all_dramas") p += "provider=${query(slug)}"
         if (category.isNotEmpty()) p += "category=${query(category)}"
-        
-        // DISTINCT LOGIC 2: HTML Front-end requires strict page indices (1, 2, 3...)
         p += "page=$page"
         p += "lang=en"
-        
         return "${ReelFrenConfig.REEL_SITE}/explore?${p.joinToString("&")}"
     }
 
@@ -406,7 +399,7 @@ object ReelFrenClient {
         map["Connection"] = "keep-alive"
 
         if (targetHost.contains("aliyuncs.com") || targetHost.contains("tiktokcdn.com") || targetHost.contains("amazonaws.com") || targetHost.contains("melolo")) {
-            return map // Explicitly return WITHOUT adding Origin or Referer for strict CDNs
+            return map // Explicitly return WITHOUT Origin or Referer
         }
 
         map["Origin"] = ReelFrenConfig.REEL_SITE
@@ -510,7 +503,6 @@ object ReelFrenClient {
         return res.text
     }
 
-    // --- HOME TRACKING ---
     suspend fun home(slug: String, page: Int = 1, category: String = ""): List<HomeItem> {
         ReelFrenLog.d("Client.home", "Step 1: API - Attempting API fetch for slug=$slug, page=$page, category=$category")
         val rawResponse = get(homeUrl(slug, category, page), isApiCall = true)
@@ -534,7 +526,6 @@ object ReelFrenClient {
         return htmlItems
     }
 
-    // --- SEARCH TRACKING ---
     suspend fun search(slug: String, term: String): List<HomeItem> {
         ReelFrenLog.d("Client.search", "Step 1: API - Attempting API search for term='$term'")
         val jsonStr = get(searchUrl(slug, term), isApiCall = true)
@@ -557,7 +548,6 @@ object ReelFrenClient {
         return htmlItems
     }
 
-    // --- DETAIL TRACKING ---
     suspend fun detail(slug: String, id: String): DetailInfo? {
         ReelFrenLog.d("Client.detail", "Step 1: API - Attempting API fetch for id=$id")
         val apiUrl = detailUrl(slug, id)
@@ -678,6 +668,7 @@ object ReelFrenParse {
     private val chipEpRegex = Regex("""(\d+)(?:<!-- -->)?\s*Episode""", RegexOption.IGNORE_CASE)
     private val nextJsEpCountRegex = Regex(""""episodes"\s*:\s*(\d+)""")
     private val totalEpCountRegex = Regex(""""totalEpisodes"\s*:\s*(\d+)""")
+    private val videoSrcRegex = Regex("""<video[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
 
     private fun clean(o: JSONObject, vararg keys: String): String {
         for (key in keys) {
@@ -1190,7 +1181,7 @@ object ReelFrenSubtitles {
             seenLabels[baseLabel] = count + 1
             val displayLabel = if (count > 0) "$baseLabel ${count + 1}" else baseLabel
 
-            callback(newSubtitleFile(lang = displayLabel, url = resolved) { this.headers = ReelFrenClient.headers(resolved) })
+            callback(SubtitleFile(lang = displayLabel, url = resolved))
         }
 
         val hlsUrls = qualities.filter { isHls(it) }.map { ReelFrenClient.absUrl(it.url) }.distinct()
@@ -1203,7 +1194,7 @@ object ReelFrenSubtitles {
                     seenLabels[baseLabel] = count + 1
                     val displayLabel = if (count > 0) "$baseLabel ${count + 1}" else baseLabel
 
-                    callback(newSubtitleFile(lang = displayLabel, url = url) { this.headers = ReelFrenClient.headers(url) })
+                    callback(SubtitleFile(lang = displayLabel, url = url))
                 }
             }
         }
@@ -1299,7 +1290,7 @@ object ReelFrenSubtitles {
     }
 
     private suspend fun extractHlsSubs(m3u8Url: String): List<SubtitleFile> {
-        val manifest = try { app.get(m3u8Url, headers = ReelFrenClient.headers(m3u8Url)).text } catch (ce: CancellationException) { throw ce } catch (_: Exception) { return emptyList() }
+        val manifest = try { app.get(m3u8Url, headers = ReelFrenClient.htmlHeaders(m3u8Url)).text } catch (ce: CancellationException) { throw ce } catch (_: Exception) { return emptyList() }
         val result = mutableListOf<SubtitleFile>()
         for (m in mediaRegex.findAll(manifest)) {
             val line = m.groupValues.getOrNull(1).orEmpty()
@@ -1311,20 +1302,20 @@ object ReelFrenSubtitles {
             val rawName = nameRegex.find(line)?.let { groupValue(it) }.orEmpty()
             val displayLabel = resolveDisplayLabel(rawLang, rawName)
             val finalSubUrl = if (abs.substringBefore('?').endsWith(".m3u8", ignoreCase = true)) { resolveSubtitleM3u8ToDirectFile(abs) ?: continue } else { abs }
-            result += newSubtitleFile(lang = displayLabel, url = finalSubUrl) { this.headers = ReelFrenClient.headers(finalSubUrl) }
+            result += SubtitleFile(lang = displayLabel, url = finalSubUrl)
         }
         return result
     }
 
     private suspend fun resolveSubtitleM3u8ToDirectFile(subM3u8Url: String): String? {
-        val subManifest = try { app.get(subM3u8Url, headers = ReelFrenClient.headers(subM3u8Url)).text } catch (ce: CancellationException) { throw ce } catch (_: Exception) { return null }
+        val subManifest = try { app.get(subM3u8Url, headers = ReelFrenClient.htmlHeaders(subM3u8Url)).text } catch (ce: CancellationException) { throw ce } catch (_: Exception) { return null }
         val segments = subManifest.lineSequence().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }.toList()
         if (segments.isEmpty()) return null
         if (segments.size == 1) return resolveRelativeUrl(subM3u8Url, segments[0]).ifBlank { null }
         val sb = StringBuilder()
         for (seg in segments) {
             val segUrl = resolveRelativeUrl(subM3u8Url, seg)
-            try { sb.append(app.get(segUrl, headers = ReelFrenClient.headers(segUrl)).text).append("\n") } catch (_: Exception) {}
+            try { sb.append(app.get(segUrl, headers = ReelFrenClient.htmlHeaders(segUrl)).text).append("\n") } catch (_: Exception) {}
         }
         if (sb.isNotEmpty()) {
             val base64 = Base64.encodeToString(sb.toString().toByteArray(), Base64.NO_WRAP)
