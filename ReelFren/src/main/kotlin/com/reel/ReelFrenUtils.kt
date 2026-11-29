@@ -321,8 +321,9 @@ object ReelFrenClient {
         if (!omitCvParam) p += "cv=$currentApiVersion"
         if (category.isNotEmpty()) p += "category=${query(category)}"
         
-        // FIX: The API uses page=x instead of offset=x for pagination. 
-        if (page > 1) p += "page=$page"
+        // DISTINCT LOGIC 1: API requires item offset (0, 20, 40...)
+        val apiOffset = (page - 1) * 20
+        if (apiOffset > 0) p += "offset=$apiOffset"
         
         return "${apiBase()}/api/home?${p.joinToString("&")}"
     }
@@ -331,8 +332,11 @@ object ReelFrenClient {
         val p = mutableListOf<String>()
         if (slug.isNotEmpty() && slug != "all_dramas") p += "provider=${query(slug)}"
         if (category.isNotEmpty()) p += "category=${query(category)}"
+        
+        // DISTINCT LOGIC 2: HTML Front-end requires strict page indices (1, 2, 3...)
         p += "page=$page"
         p += "lang=en"
+        
         return "${ReelFrenConfig.REEL_SITE}/explore?${p.joinToString("&")}"
     }
 
@@ -401,10 +405,8 @@ object ReelFrenClient {
         map["Accept"] = "*/*"
         map["Connection"] = "keep-alive"
 
-        // FIX: The website explicitly uses <meta name="referrer" content="no-referrer">.
-        // The browser natively sends NO Referer and NO Origin to the video CDN. We must mimic this completely to bypass 403s.
         if (targetHost.contains("aliyuncs.com") || targetHost.contains("tiktokcdn.com") || targetHost.contains("amazonaws.com") || targetHost.contains("melolo")) {
-            return map // Explicitly return empty headers (NO Origin, NO Referer)
+            return map // Explicitly return WITHOUT adding Origin or Referer for strict CDNs
         }
 
         map["Origin"] = ReelFrenConfig.REEL_SITE
@@ -508,6 +510,7 @@ object ReelFrenClient {
         return res.text
     }
 
+    // --- HOME TRACKING ---
     suspend fun home(slug: String, page: Int = 1, category: String = ""): List<HomeItem> {
         ReelFrenLog.d("Client.home", "Step 1: API - Attempting API fetch for slug=$slug, page=$page, category=$category")
         val rawResponse = get(homeUrl(slug, category, page), isApiCall = true)
@@ -531,6 +534,7 @@ object ReelFrenClient {
         return htmlItems
     }
 
+    // --- SEARCH TRACKING ---
     suspend fun search(slug: String, term: String): List<HomeItem> {
         ReelFrenLog.d("Client.search", "Step 1: API - Attempting API search for term='$term'")
         val jsonStr = get(searchUrl(slug, term), isApiCall = true)
@@ -553,6 +557,7 @@ object ReelFrenClient {
         return htmlItems
     }
 
+    // --- DETAIL TRACKING ---
     suspend fun detail(slug: String, id: String): DetailInfo? {
         ReelFrenLog.d("Client.detail", "Step 1: API - Attempting API fetch for id=$id")
         val apiUrl = detailUrl(slug, id)
