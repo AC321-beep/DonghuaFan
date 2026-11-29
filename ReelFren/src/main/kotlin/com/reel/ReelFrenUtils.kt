@@ -383,13 +383,9 @@ object ReelFrenClient {
         map["User-Agent"] = GLOBAL_MOBILE_UA 
         map["Accept"] = "*/*"
         map["Connection"] = "keep-alive"
-
-        if (targetHost.contains("tiktokcdn.com") || targetHost.contains("amazonaws.com")) {
-            return map
-        }
-
         map["Origin"] = ReelFrenConfig.REEL_SITE
         map["Referer"] = "${ReelFrenConfig.REEL_SITE}/"
+        
         return map
     }
 
@@ -657,6 +653,37 @@ object ReelFrenParse {
             }
         }
         return null
+    }
+
+    // --- RESTORED JSON API HOME/SEARCH PARSER ---
+    fun homeItems(body: String): List<HomeItem> {
+        if (body.isBlank()) return emptyList()
+        val root = runCatching { JSONObject(body) }.getOrNull() ?: return emptyList()
+
+        val dataObj = root.optJSONObject("data")
+        var arr = root.optJSONArray("data")
+            ?: dataObj?.optJSONArray("items")
+            ?: dataObj?.optJSONArray("list")
+            ?: dataObj?.optJSONArray("results")
+            ?: root.optJSONArray("items")
+            ?: root.optJSONArray("list")
+            ?: root.optJSONArray("results")
+
+        if (arr == null) {
+            arr = findArrayRecursively(root, "data", "items", "list", "results") ?: return emptyList()
+        }
+
+        return (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            val id = clean(o, "id").ifEmpty { clean(o, "dramaId") }
+            val title = clean(o, "title").ifEmpty { clean(o, "name") }
+
+            if (id.isEmpty() || title.isEmpty()) null
+            else {
+                val epCount = o.optInt("episodes").takeIf { it > 0 } ?: o.optInt("totalEpisodes").takeIf { it > 0 } ?: o.optInt("episodeCount").takeIf { it > 0 } ?: 0
+                HomeItem(id = id, provider = clean(o, "provider"), title = title, cover = ReelFrenClient.absUrl(clean(o, "cover").ifEmpty { clean(o, "poster") }), intro = clean(o, "intro"), episodes = epCount)
+            }
+        }
     }
 
     fun detail(body: String): DetailInfo? {
