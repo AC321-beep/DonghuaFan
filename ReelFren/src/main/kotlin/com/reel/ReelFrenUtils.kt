@@ -319,10 +319,8 @@ object ReelFrenClient {
         p += "lang=en"
         if (!omitCvParam) p += "cv=$currentApiVersion"
         if (category.isNotEmpty()) p += "category=${query(category)}"
-        
         val apiOffset = (page - 1) * 20
         if (apiOffset > 0) p += "offset=$apiOffset"
-        
         return "${apiBase()}/api/home?${p.joinToString("&")}"
     }
 
@@ -401,7 +399,7 @@ object ReelFrenClient {
         map["Connection"] = "keep-alive"
 
         if (targetHost.contains("aliyuncs.com") || targetHost.contains("tiktokcdn.com") || targetHost.contains("amazonaws.com") || targetHost.contains("melolo")) {
-            return map 
+            return map // Explicitly return WITHOUT adding Origin or Referer for strict CDNs
         }
 
         map["Origin"] = ReelFrenConfig.REEL_SITE
@@ -505,59 +503,50 @@ object ReelFrenClient {
         return res.text
     }
 
-    // --- ENHANCED PAGINATION LOGGING ---
     suspend fun home(slug: String, page: Int = 1, category: String = ""): List<HomeItem> {
-        val apiUrl = homeUrl(slug, category, page)
-        ReelFrenLog.d("Client.home", "Step 1: API - Attempting fetch: $apiUrl")
-        val apiRes = getDetailed(apiUrl, isApiCall = true)
-        ReelFrenLog.d("Client.home", "API Response - Code: ${apiRes.code}, Size: ${apiRes.text.length}, Error: ${apiRes.errorMsg}")
+        val apiEndpoint = homeUrl(slug, category, page)
+        ReelFrenLog.d("Client.home", "Step 1: API - slug=$slug page=$page url=$apiEndpoint")
         
-        val apiItems = apiRes.text.takeIf { it.isNotEmpty() }?.let(ReelFrenParse::homeItems).orEmpty()
+        val rawResponse = get(apiEndpoint, isApiCall = true)
+        val apiItems = rawResponse?.let(ReelFrenParse::homeItems).orEmpty()
         
-        if (apiItems.isNotEmpty() || category.isNotEmpty()) {
-            ReelFrenLog.d("Client.home", "Step 1: API SUCCESS - Returned ${apiItems.size} items.")
+        if (apiItems.isNotEmpty()) {
+            ReelFrenLog.d("Client.home", "Step 1: API SUCCESS - slug=$slug page=$page items=${apiItems.size}")
             return apiItems
         }
 
-        val htmlUrl = homeHtmlUrl(slug, page, category)
-        ReelFrenLog.d("Client.home", "Step 2: HTML Fallback - API failed/empty. Attempting fetch: $htmlUrl")
-        val htmlRes = getDetailed(htmlUrl, isApiCall = false)
-        ReelFrenLog.d("Client.home", "HTML Response - Code: ${htmlRes.code}, Size: ${htmlRes.text.length}, Error: ${htmlRes.errorMsg}")
+        val htmlEndpoint = homeHtmlUrl(slug, page, category)
+        ReelFrenLog.d("Client.home", "Step 2: HTML Fallback - API empty. Attempting slug=$slug page=$page url=$htmlEndpoint")
         
-        if (htmlRes.text.isEmpty()) {
-            ReelFrenLog.d("Client.home", "Step 2: HTML Fallback FAILED - Empty HTML response.")
+        val htmlStr = get(htmlEndpoint, isApiCall = false)
+        if (htmlStr.isNullOrEmpty()) {
+            ReelFrenLog.d("Client.home", "Step 2: HTML Fallback FAILED - empty response for slug=$slug page=$page")
             return emptyList()
         }
         
-        val htmlItems = ReelFrenParse.homeHtml(htmlRes.text, slug)
-        ReelFrenLog.d("Client.home", "Step 2: HTML Fallback SUCCESS - Returned ${htmlItems.size} items.")
+        val htmlItems = ReelFrenParse.homeHtml(htmlStr, slug)
+        ReelFrenLog.d("Client.home", "Step 2: HTML Fallback DONE - slug=$slug page=$page items=${htmlItems.size}")
         return htmlItems
     }
 
     suspend fun search(slug: String, term: String): List<HomeItem> {
-        val apiUrl = searchUrl(slug, term)
-        ReelFrenLog.d("Client.search", "Step 1: API - Attempting search: $apiUrl")
-        val apiRes = getDetailed(apiUrl, isApiCall = true)
-        ReelFrenLog.d("Client.search", "API Response - Code: ${apiRes.code}, Size: ${apiRes.text.length}, Error: ${apiRes.errorMsg}")
-        
-        val apiItems = apiRes.text.takeIf { it.isNotEmpty() }?.let(ReelFrenParse::homeItems).orEmpty()
+        ReelFrenLog.d("Client.search", "Step 1: API - Attempting API search for term='$term'")
+        val jsonStr = get(searchUrl(slug, term), isApiCall = true)
+        val apiItems = jsonStr?.let(ReelFrenParse::homeItems).orEmpty()
         
         if (apiItems.isNotEmpty()) {
             ReelFrenLog.d("Client.search", "Step 1: API SUCCESS - Returned ${apiItems.size} items.")
             return apiItems
         }
 
-        val htmlUrl = searchHtmlUrl(slug, term)
-        ReelFrenLog.d("Client.search", "Step 2: HTML Fallback - API search empty. Attempting fetch: $htmlUrl")
-        val htmlRes = getDetailed(htmlUrl, isApiCall = false)
-        ReelFrenLog.d("Client.search", "HTML Response - Code: ${htmlRes.code}, Size: ${htmlRes.text.length}, Error: ${htmlRes.errorMsg}")
-        
-        if (htmlRes.text.isEmpty()) {
-            ReelFrenLog.d("Client.search", "Step 2: HTML Fallback FAILED - Empty HTML response.")
+        ReelFrenLog.d("Client.search", "Step 2: HTML Fallback - API search failed/empty. Attempting HTML fetch.")
+        val htmlStr = get(searchHtmlUrl(slug, term), isApiCall = false)
+        if (htmlStr.isNullOrEmpty()) {
+            ReelFrenLog.d("Client.search", "Step 2: HTML Fallback FAILED - HTML response is empty.")
             return emptyList()
         }
         
-        val htmlItems = ReelFrenParse.searchHtml(htmlRes.text, slug, term)
+        val htmlItems = ReelFrenParse.searchHtml(htmlStr, slug, term)
         ReelFrenLog.d("Client.search", "Step 2: HTML Fallback SUCCESS - Returned ${htmlItems.size} items.")
         return htmlItems
     }
@@ -682,7 +671,6 @@ object ReelFrenParse {
     private val chipEpRegex = Regex("""(\d+)(?:<!-- -->)?\s*Episode""", RegexOption.IGNORE_CASE)
     private val nextJsEpCountRegex = Regex(""""episodes"\s*:\s*(\d+)""")
     private val totalEpCountRegex = Regex(""""totalEpisodes"\s*:\s*(\d+)""")
-    private val videoSrcRegex = Regex("""<video[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
 
     private fun clean(o: JSONObject, vararg keys: String): String {
         for (key in keys) {
