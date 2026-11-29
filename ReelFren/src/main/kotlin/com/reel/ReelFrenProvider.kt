@@ -261,15 +261,17 @@ class ReelFrenProvider : MainAPI() {
                 p.qualities.forEach { q ->
                     val qUrl = ReelFrenClient.absUrl(q.url)
                     if (qUrl.isNotBlank() && qUrl.startsWith("http")) {
+                        val headers = ReelFrenClient.videoHeaders(qUrl)
                         callback(
                             com.lagradost.cloudstream3.utils.ExtractorLink(
                                 source = name,
                                 name = "Server $serverId",
                                 url = qUrl,
-                                referer = "${ReelFrenConfig.REEL_SITE}/",
+                                // FIX: Dynamically read Referer from headers map to respect Aliyun blocking
+                                referer = headers["Referer"] ?: "",
                                 quality = ReelFrenQuality.of(q.label),
                                 type = ReelFrenQuality.linkType(qUrl, q.format),
-                                headers = ReelFrenClient.videoHeaders(qUrl)
+                                headers = headers
                             )
                         )
                         found = true
