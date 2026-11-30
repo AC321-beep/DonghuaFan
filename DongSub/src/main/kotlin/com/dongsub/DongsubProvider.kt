@@ -561,52 +561,45 @@ class DailymotionCustomDong : ExtractorApi() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
-        Log.e(TAG, "--- DailymotionCustomDong START ---")
-        Log.e(TAG, "DailymotionCustomDong processing URL: $url")
-        
         var videoId = Regex("""[?&]video=([a-zA-Z0-9_-]+)""").find(url)?.groupValues?.get(1)
         if (videoId == null) videoId = Regex("""/video/([a-zA-Z0-9_-]+)""").find(url)?.groupValues?.get(1)
         if (videoId == null) videoId = Regex("""dai\.ly/([a-zA-Z0-9_-]+)""").find(url)?.groupValues?.get(1)
         if (videoId == null) videoId = Regex("""(?:embed/)?(?:video|html|player)/([a-zA-Z0-9_-]+)""").find(url)?.groupValues?.get(1)
         
-        if (videoId.isNullOrBlank()) {
-            Log.e(TAG, "DailymotionCustomDong: Failed to extract videoId from URL.")
-            return
-        }
-        
-        Log.e(TAG, "DailymotionCustomDong extracted videoId: $videoId")
+        if (videoId.isNullOrBlank()) return
         
         try {
+            // Use 'x110cm' as it is the exact player ID Dongsub uses to pass Dailymotion's domain whitelist
+            val playerReferer = "https://geo.dailymotion.com/player/x110cm.html?video=$videoId"
             val encodedEmbedder = URLEncoder.encode("https://www.dongsub.net/", "UTF-8")
             val metadataUrl = "https://www.dailymotion.com/player/metadata/video/$videoId?embedder=$encodedEmbedder&app=com.dailymotion.neon&locale=en_US&is_native_app=0"
             
-            // To figure out if it needs a specific player ID, we will log the API response strictly
-            val headers = mapOf(
-                "Referer" to "https://geo.dailymotion.com/player/xofxc.html?video=$videoId",
+            val reqHeaders = mapOf(
+                "Referer" to playerReferer,
                 "Origin"  to "https://geo.dailymotion.com",
+                "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            )
+            // Required to bypass age-restricted anime episodes (Fixes missing links for Ep 1)
+            val reqCookies = mapOf(
+                "ff" to "off",
+                "family_filter" to "off"
             )
             
-            Log.e(TAG, "DailymotionCustomDong executing API request to: $metadataUrl")
-            val responseReq = app.get(metadataUrl, headers = headers)
-            Log.e(TAG, "DailymotionCustomDong API Status Code: ${responseReq.code}")
-            Log.e(TAG, "DailymotionCustomDong API Raw Body preview: ${responseReq.text.take(500)}")
+            val response = app.get(metadataUrl, headers = reqHeaders, cookies = reqCookies).parsedSafe<DailymotionResponseDong>()
             
-            val response = AppUtils.parseJson<DailymotionResponseDong>(responseReq.text)
-            
-            response.subtitles?.data?.forEach { (key, subData) ->
+            // Subtitle Extraction
+            response?.subtitles?.data?.forEach { (key, subData) ->
                 val label = subData.label?.takeIf { it.isNotBlank() } ?: key
                 subData.urls?.forEach { subUrl ->
                     if (subUrl.isNotBlank()) {
-                        Log.e(TAG, "Yielding subtitle: $label -> $subUrl")
                         subtitleCallback(SubtitleFile(label, subUrl))
                     }
                 }
             }
 
-            val autoUrl = response.qualities?.auto?.firstOrNull()?.url
+            val autoUrl = response?.qualities?.auto?.firstOrNull()?.url
             
             if (!autoUrl.isNullOrBlank()) {
-                Log.e(TAG, "DailymotionCustomDong found Auto URL via API: $autoUrl")
                 callback(
                     newExtractorLink(
                         name = name,
@@ -614,19 +607,17 @@ class DailymotionCustomDong : ExtractorApi() {
                         url = autoUrl,
                         type = ExtractorLinkType.M3U8
                     ) {
-                        this.referer = mainUrl
+                        // CRITICAL FIX: Must be geo.dailymotion to prevent ExoPlayer 2004 Error (403 Forbidden)
+                        this.referer = "https://geo.dailymotion.com/"
                     }
                 )
             } else {
-                Log.e(TAG, "DailymotionCustomDong API failed to find Auto URL. Executing HTML Fallback...")
+                // HTML Fallback
                 val htmlResponse = app.get("https://www.dailymotion.com/embed/video/$videoId")
-                Log.e(TAG, "DailymotionCustomDong HTML Fallback Status Code: ${htmlResponse.code}")
-                
                 val m3u8Regex = Regex(""""url":"([^"]+\.m3u8[^"]*)"""").find(htmlResponse.text)?.groupValues?.get(1)
                 
                 if (m3u8Regex != null) {
                     val cleanM3u8 = m3u8Regex.replace("\\/", "/")
-                    Log.e(TAG, "DailymotionCustomDong HTML Fallback successfully found m3u8: $cleanM3u8")
                     callback(
                         newExtractorLink(
                             name = name,
@@ -634,42 +625,37 @@ class DailymotionCustomDong : ExtractorApi() {
                             url = cleanM3u8,
                             type = ExtractorLinkType.M3U8
                         ) {
-                            this.referer = mainUrl
+                            this.referer = "https://geo.dailymotion.com/"
                         }
                     )
-                } else {
-                    Log.e(TAG, "DailymotionCustomDong HTML Fallback failed to find an m3u8 URL in the page source.")
                 }
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "DailymotionCustomDong FATAL ERROR", e)
-        }
-        Log.e(TAG, "--- DailymotionCustomDong END ---")
+        } catch (e: Exception) {}
     }
 
-    @JsonIgnoreProperties(ignoreUnknown = true)
+    @com.fasterxml.jackson.annotation.JsonIgnoreProperties(ignoreUnknown = true)
     private data class DailymotionResponseDong(
         val qualities: DailymotionQualitiesDong? = null,
         val subtitles: DailymotionSubtitlesDong? = null
     )
 
-    @JsonIgnoreProperties(ignoreUnknown = true)
+    @com.fasterxml.jackson.annotation.JsonIgnoreProperties(ignoreUnknown = true)
     private data class DailymotionSubtitlesDong(
         val data: Map<String, DailymotionSubtitleData>? = null
     )
 
-    @JsonIgnoreProperties(ignoreUnknown = true)
+    @com.fasterxml.jackson.annotation.JsonIgnoreProperties(ignoreUnknown = true)
     private data class DailymotionSubtitleData(
         val label: String? = null,
         val urls: List<String>? = null
     )
 
-    @JsonIgnoreProperties(ignoreUnknown = true)
+    @com.fasterxml.jackson.annotation.JsonIgnoreProperties(ignoreUnknown = true)
     private data class DailymotionQualitiesDong(
         val auto: List<DailymotionStreamDong>? = null
     )
 
-    @JsonIgnoreProperties(ignoreUnknown = true)
+    @com.fasterxml.jackson.annotation.JsonIgnoreProperties(ignoreUnknown = true)
     private data class DailymotionStreamDong(
         val type: String? = null, 
         val url: String? = null
