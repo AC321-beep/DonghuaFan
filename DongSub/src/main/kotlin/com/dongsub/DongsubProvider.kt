@@ -11,6 +11,7 @@ import org.json.JSONObject
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
 
 class DongsubProvider : MainAPI() {
     override var mainUrl = "https://www.dongsub.net"
@@ -37,6 +38,12 @@ class DongsubProvider : MainAPI() {
             "donghua", "anime", "episode", "episodes", "series",
             "movie", "movies", "ongoing", "completed", "ova", "ona"
         )
+        
+        // Dailymotion extraction constants
+        const val DEFAULT_DM_PLAYER_ID = "xofxc"
+        val dmVideoIdRegex = Regex("""[?&]video=(x[a-zA-Z0-9]+)""", RegexOption.IGNORE_CASE)
+        val dmEmbedPathRegex = Regex("""/(?:embed/)?(?:video|html|player)/(x[a-zA-Z0-9]+)""", RegexOption.IGNORE_CASE)
+        val daiLyPathRegex = Regex("""dai\.ly/(x[a-zA-Z0-9]+)""", RegexOption.IGNORE_CASE)
     }
 
     private val pageLock = Mutex()
@@ -63,19 +70,15 @@ class DongsubProvider : MainAPI() {
     private fun parseTitle(raw: String): ParsedTitle {
         var s = raw.trim()
 
-        // 1. Strip resolution, source, and sub/dub tags
         s = s.replace(Regex("(?i)\\b(?:Subtitles?|Sub|Dub|Raw|480p|720p|1080p|2160p|4K|UHD|HD|SD|BluRay|WEB[- ]?DL|Good Sub)\\b"), "")
-        // Strip bracketed info like [1080p] or (Eng Sub) at the end of the string
         s = s.replace(Regex("\\s*[\\[(][^\\])]*[\\])]\\s*$"), "")
 
         var episode: Int? = null
-        // 2. Explicit episode markers, safely ignoring ranges (e.g. Episode 5-6 -> takes 5)
         Regex("(?i)(?:Episode|Eps?\\.?|Ep\\.?|#)\\s*(\\d+)(?:\\s*-\\s*\\d+)?(?:\\s*-\\s*(?:END|End))?").find(s)?.let { m ->
             episode = m.groupValues[1].toIntOrNull()
             s = s.removeRange(m.range.first, m.range.last + 1)
         }
         
-        // 3. Fallback: Catch trailing number with hyphen (e.g. "One Piece - 1085")
         if (episode == null) {
             Regex("(?i)\\s+-\\s*(\\d+)(?:\\s*-\\s*\\d+)?\\s*$").find(s)?.let { m ->
                 episode = m.groupValues[1].toIntOrNull()
@@ -84,13 +87,11 @@ class DongsubProvider : MainAPI() {
         }
 
         var season: Int? = null
-        // 4. Season markers (e.g. Season 2, S2, Final Season 4)
         Regex("(?i)[(\\[]?\\s*(?:Final\\s+)?(?:Season|S)\\s*(\\d+)\\s*[)\\]]?").find(s)?.let { m ->
             season = m.groupValues[1].toIntOrNull()
             s = s.removeRange(m.range.first, m.range.last + 1)
         }
 
-        // 5. Clean trailing separators left behind (dashes, colons, pipes)
         val base = s.replace(Regex("\\s*[-–:,|]+\\s*$"), "")
             .replace(Regex("\\s+"), " ")
             .trim()
@@ -178,7 +179,6 @@ class DongsubProvider : MainAPI() {
     }
 
     private fun Element.toSearchResult(): AnimeSearchResponse? {
-        // Grab the CLEAN title directly from the HTML (e.g. 'Allure Of The Warring Goddess')
         val a = selectFirst("a.home-title, a.grid2-tt, div.series-title a")
             ?: selectFirst("h3.post-title a")
             ?: selectFirst("a.gbox")
@@ -194,7 +194,6 @@ class DongsubProvider : MainAPI() {
                 ?: img?.attr("src")?.ifBlank { null }
         )
 
-        // Fixes the "Eps 5-6 HD" bug. Regex("\\d+") guarantees we only grab the '5'
         val epText = selectFirst("span.epsid, span.tipeps span")?.text()
         val epNum = epText?.let { Regex("\\d+").find(it)?.value?.toIntOrNull() }
 
@@ -383,7 +382,6 @@ class DongsubProvider : MainAPI() {
         val candidates = (searchCandidates + labelCandidates).toMutableList()
         val baseKey = seriesKey(seriesBase)
 
-        // Strict grouping into a unified Episode list
         val episodes = candidates.asSequence()
             .filter { (t, _) ->
                 val candidateKey = seriesKey(t)
@@ -396,7 +394,7 @@ class DongsubProvider : MainAPI() {
                 val p = parseTitle(t)
                 
                 newEpisode(u) {
-                    this.name = t // Leave original title inside the list so they know if it's an OVA
+                    this.name = t
                     this.season = p.season
                     this.episode = p.episode
                 }
@@ -424,7 +422,7 @@ class DongsubProvider : MainAPI() {
     }
 
     // ═══════════════════════════════════════════════════════════════════
-    //  loadLinks()
+    //  loadLinks() & Extractor
     // ═══════════════════════════════════════════════════════════════════
 
     override suspend fun loadLinks(
@@ -440,39 +438,168 @@ class DongsubProvider : MainAPI() {
         var handled = false
         val seen = mutableSetOf<String>()
 
-        doc.select("select#selectServ option[value]").forEach { opt ->
-            val raw = opt.attr("value").trim()
-            if (raw.isBlank() || !seen.add(raw)) return@forEach
+        suspend fun resolve(rawUrl: String) {
+            var url = rawUrl.trim().replace("\\/", "/").replace("\\\"", "").replace("&amp;", "&").trim('"', '\'', ' ')
+            if (url.isBlank() || url.startsWith("about:") || url.startsWith("data:") || url.startsWith("javascript:")) return
+            
+            if (url.startsWith("//")) url = "https:$url"
+            else if (!url.startsWith("http")) return
+            
+            if (!seen.add(url)) return
 
-            val dmId = Regex("""[?&]video=([A-Za-z0-9]+)""")
-                .find(raw)?.groupValues?.getOrNull(1)
-
-            val candidates = buildList {
-                if (dmId != null) {
-                    add("https://www.dailymotion.com/video/$dmId")
-                    add("https://www.dailymotion.com/embed/video/$dmId")
-                }
-                add(raw)
-            }
-            for (c in candidates) {
+            if (url.contains("dailymotion.com", true) || url.contains("dai.ly", true)) {
                 try {
-                    loadExtractor(c, referer = mainUrl,
-                        subtitleCallback = subtitleCallback, callback = callback)
+                    extractDailymotion(url, data, subtitleCallback) {
+                        callback(it)
+                        handled = true
+                    }
+                } catch (e: Exception) {
+                    // Fallback to internal extractor if custom fails
+                    loadExtractor(url, referer = mainUrl, subtitleCallback, callback)
                     handled = true
-                    break
+                }
+            } else {
+                try {
+                    loadExtractor(url, referer = mainUrl, subtitleCallback, callback)
+                    handled = true
                 } catch (_: Exception) {}
             }
         }
 
-        doc.select("iframe").forEach { frame ->
-            val src = frame.attr("data-src").ifBlank { frame.attr("src") }.trim()
-            if (!src.startsWith("http") || !seen.add(src)) return@forEach
-            try {
-                loadExtractor(src, referer = mainUrl,
-                    subtitleCallback = subtitleCallback, callback = callback)
-                handled = true
-            } catch (_: Exception) {}
+        // 1. Visible iframes
+        doc.select("iframe").forEach { iframe ->
+            val src = iframe.attr("data-litespeed-src").ifBlank { iframe.attr("data-src") }.ifBlank { iframe.attr("src") }
+            if (src.isNotBlank()) resolve(src)
         }
+
+        // 2. Mirrors & Selectors
+        doc.select("select#selectServ option[value], .mobius option[value], .mirror option[data-em]").forEach { opt ->
+            val raw = opt.attr("value").ifBlank { opt.attr("data-em") }.trim()
+            if (raw.isNotBlank()) {
+                val dmId = Regex("""[?&]video=(x[A-Za-z0-9]+)""", RegexOption.IGNORE_CASE).find(raw)?.groupValues?.getOrNull(1)
+                if (dmId != null) {
+                    resolve("https://www.dailymotion.com/video/$dmId")
+                } else if (raw.matches(Regex("""(?i)^x[a-z0-9]{6,12}$"""))) {
+                    resolve("https://www.dailymotion.com/video/$raw")
+                } else {
+                    resolve(raw)
+                }
+            }
+        }
+
+        // 3. The Hex-Decoder Pipeline (Finds the hidden Dailymotion array)
+        val hexDecodedHtml = doc.html().replace(Regex("""\\x([0-9a-fA-F]{2})""")) {
+            it.groupValues[1].toIntOrNull(16)?.toChar()?.toString() ?: it.value
+        }
+        val htmlUnescaped = hexDecodedHtml.replace("\\/", "/").replace("\\\"", "\"").replace("&amp;", "&")
+
+        val rawUrlRegex = Regex("""(?:https?:)?//[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/[^"'\s<>\\]+""")
+        rawUrlRegex.findAll(htmlUnescaped)
+            .map { it.value.trimEnd('"', '\'', ')', ';', ',') }
+            .filter { u ->
+                u.contains("dailymotion.com", true) || 
+                u.contains("dai.ly", true) || 
+                u.contains("ok.ru", true) || 
+                u.contains("youtube.com", true) ||
+                u.contains("youtu.be", true)
+            }.distinct().forEach { u ->
+                resolve(u)
+            }
+
         return handled
+    }
+
+    private suspend fun extractDailymotion(
+        url: String,
+        episodeReferer: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit,
+    ) {
+        val videoId = dmVideoIdRegex.find(url)?.groupValues?.getOrNull(1)
+            ?: dmEmbedPathRegex.find(url)?.groupValues?.getOrNull(1)
+            ?: daiLyPathRegex.find(url)?.groupValues?.getOrNull(1)
+
+        if (videoId.isNullOrBlank()) {
+            loadExtractor(url, episodeReferer, subtitleCallback, callback)
+            return
+        }
+
+        val playerReferer   = "https://geo.dailymotion.com/player/$DEFAULT_DM_PLAYER_ID.html?video=$videoId"
+        val encodedEmbedder = URLEncoder.encode(episodeReferer, "UTF-8")
+        val metadataUrl = "https://www.dailymotion.com/player/metadata/video/$videoId" +
+            "?embedder=$encodedEmbedder&app=com.dailymotion.neon&locale=en_US&is_native_app=0"
+
+        val headers = mapOf(
+            "Referer" to playerReferer,
+            "Origin"  to "https://geo.dailymotion.com",
+        )
+        val cookies = mapOf(
+            "ff"            to "off",
+            "family_filter" to "off",
+        )
+
+        val responseText = try {
+            app.get(metadataUrl, headers = headers, cookies = cookies).text
+        } catch (e: Exception) {
+            loadExtractor(url, episodeReferer, subtitleCallback, callback)
+            return
+        }
+
+        val json = try { JSONObject(responseText) } catch (_: Exception) { return }
+
+        if (json.optJSONObject("error") != null) {
+            loadExtractor(url, episodeReferer, subtitleCallback, callback)
+            return
+        }
+
+        // Subtitles
+        json.optJSONObject("subtitles")?.optJSONObject("data")?.let { subsData ->
+            val subKeys = subsData.keys()
+            while (subKeys.hasNext()) {
+                val key    = subKeys.next()
+                val subObj = subsData.optJSONObject(key) ?: continue
+                val label  = subObj.optString("label").ifBlank { key }
+                val urls   = subObj.optJSONArray("urls") ?: continue
+                for (i in 0 until urls.length()) {
+                    val subUrl = urls.optString(i)
+                    if (subUrl.isNotBlank()) {
+                        subtitleCallback(SubtitleFile(label, subUrl))
+                    }
+                }
+            }
+        }
+
+        val qualities = json.optJSONObject("qualities") ?: return
+        val masterUrl = qualities.optJSONArray("auto")
+            ?.optJSONObject(0)?.optString("url")
+            ?.takeIf { it.isNotBlank() && it.contains(".m3u8", true) }
+            ?: return
+
+        val masterText = runCatching {
+            app.get(masterUrl, cacheTime = 30, cacheUnit = TimeUnit.MINUTES).text
+        }.getOrNull()
+        
+        val hasSeparateAudio = masterText.isNullOrEmpty() ||
+            masterText.contains("EXT-X-MEDIA:TYPE=AUDIO", ignoreCase = true)
+
+        if (hasSeparateAudio) {
+            callback(ExtractorLink("Dailymotion", "Dailymotion", masterUrl, "https://geo.dailymotion.com/", Qualities.Unknown.value, true))
+            return
+        }
+
+        val generated = runCatching {
+            M3u8Helper.generateM3u8(
+                "Dailymotion",
+                masterUrl,
+                "https://geo.dailymotion.com/",
+                headers = mapOf("Origin" to "https://geo.dailymotion.com"),
+            )
+        }.getOrNull().orEmpty()
+
+        if (generated.isNotEmpty()) {
+            generated.forEach { callback(it) }
+        } else {
+            callback(ExtractorLink("Dailymotion", "Dailymotion", masterUrl, "https://geo.dailymotion.com/", Qualities.Unknown.value, true))
+        }
     }
 }
