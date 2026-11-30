@@ -1,6 +1,7 @@
 package com.anime4i
 
 import android.util.Base64
+import android.util.Log
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
@@ -24,6 +25,7 @@ class Anime4iProvider : MainAPI() {
 
     private companion object {
         const val PAGE_FETCH_TIMEOUT_MS = 15_000L
+        const val TAG = "Anime4iDebug" // DEBUG TAG
     }
 
     private val defaultHeaders = mapOf(
@@ -32,7 +34,6 @@ class Anime4iProvider : MainAPI() {
         "Origin" to mainUrl
     )
 
-    // Cleaned up selector: only match article.bs (not div.bsx which is a child)
     private val cardSelector = "article.bs"
 
     override val mainPage = mainPageOf(
@@ -41,7 +42,9 @@ class Anime4iProvider : MainAPI() {
     )
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        // Fix WordPress pagination formatting
+        Log.e(TAG, "========================================")
+        Log.e(TAG, "getMainPage START | Section: '${request.name}' | Data: '${request.data}' | Page: $page")
+        
         val url = if (page == 1) {
             "$mainUrl/${request.data}"
         } else {
@@ -53,42 +56,92 @@ class Anime4iProvider : MainAPI() {
                 "$mainUrl/${path}page/$page/"
             }
         }
+        Log.e(TAG, "Final URL to fetch: $url")
 
         val document = try {
             withTimeoutOrNull(PAGE_FETCH_TIMEOUT_MS) {
                 app.get(url, headers = defaultHeaders).document
             }
         } catch (e: CancellationException) {
+            Log.e(TAG, "Fetch CANCELLED", e)
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.e(TAG, "Fetch FAILED with exception", e)
             null
-        } ?: return newHomePageResponse(request.name, emptyList())
+        }
 
-        // FIXED: Handle Root Page vs Paginated Pages correctly to avoid duplicates
+        if (document == null) {
+            Log.e(TAG, "Document is NULL. Returning empty list.")
+            return newHomePageResponse(request.name, emptyList())
+        }
+        Log.e(TAG, "Document fetched successfully. HTML length: ${document.html().length}")
+
+        // DEBUG: Check raw HTML for the expected containers
+        val hasNormalListupd = document.select(".listupd.normal").isNotEmpty()
+        val hasPopularListupd = document.select(".listupd.popularslider").isNotEmpty()
+        Log.e(TAG, "HTML contains '.listupd.normal': $hasNormalListupd")
+        Log.e(TAG, "HTML contains '.listupd.popularslider': $hasPopularListupd")
+
         val elements = if (request.data.isEmpty() && page == 1) {
-            // Root page: Isolate "Latest Release" section to avoid mixing with Popular/Recommendation
-            document.select(".listupd.normal article.bs").ifEmpty {
+            Log.e(TAG, "Using ROOT PAGE selector: '.listupd.normal article.bs'")
+            val selected = document.select(".listupd.normal article.bs")
+            Log.e(TAG, "Root selector found ${selected.size} elements.")
+            if (selected.isEmpty()) {
+                Log.e(TAG, "Root selector EMPTY! Falling back to generic 'article.bs'")
                 document.select(cardSelector)
+            } else {
+                selected
             }
         } else {
-            // Paginated pages: Standard grid structure
+            Log.e(TAG, "Using PAGINATED/OTHER selector: 'article.bs'")
             document.select(cardSelector)
+        }
+
+        Log.e(TAG, "Total elements selected for parsing: ${elements.size}")
+        
+        // DEBUG: Print first 3 elements raw HTML
+        elements.take(3).forEachIndexed { index, el ->
+            Log.e(TAG, "--- Element $index Raw HTML ---")
+            Log.e(TAG, el.outerHtml().take(500))
+            Log.e(TAG, "-----------------------------")
         }
 
         val items = elements
             .mapNotNull { it.toSearchResult() }
             .distinctBy { it.url }
 
+        Log.e(TAG, "After parsing and distinctBy: ${items.size} unique items.")
+        Log.e(TAG, "========================================")
+
         return newHomePageResponse(request.name, items)
     }
 
     private fun Element.toSearchResult(): AnimeSearchResponse? {
-        val a = this.selectFirst("a") ?: return null
-        val title = a.attr("title").ifEmpty { 
+        Log.e(TAG, "toSearchResult called on tag: '${this.tagName()}', classes: '${this.className()}'")
+        
+        val a = this.selectFirst("a")
+        if (a == null) {
+            Log.e(TAG, "  -> RETURNING NULL: No 'a' tag found inside element.")
+            return null
+        }
+        
+        val rawTitle = a.attr("title")
+        Log.e(TAG, "  -> Raw 'a' title attr: '$rawTitle'")
+        
+        val title = rawTitle.ifEmpty { 
             this.selectFirst(".tt h2, .tt")?.text()?.trim() ?: "" 
-        }.ifBlank { return null }
+        }.ifBlank { 
+            Log.e(TAG, "  -> RETURNING NULL: Title is blank.")
+            return null 
+        }
 
-        val href = fixUrlNull(a.attr("href")) ?: return null
+        val href = fixUrlNull(a.attr("href"))
+        if (href == null) {
+            Log.e(TAG, "  -> RETURNING NULL: href is null.")
+            return null
+        }
+        Log.e(TAG, "  -> Parsed href: '$href'")
+
         val posterUrl = fixUrlNull(
             this.selectFirst("img")?.let { img ->
                 img.attr("data-src").ifEmpty { 
@@ -98,9 +151,11 @@ class Anime4iProvider : MainAPI() {
                 }
             }
         )
+        Log.e(TAG, "  -> Parsed poster: '$posterUrl'")
 
         val epString = this.selectFirst(".epx")?.text()?.replace(Regex("[^0-9]"), "")
         val epNum = epString?.toIntOrNull()
+        Log.e(TAG, "  -> Parsed epNum: $epNum")
 
         return newAnimeSearchResponse(title, href, TvType.Anime) {
             this.posterUrl = posterUrl
@@ -109,6 +164,7 @@ class Anime4iProvider : MainAPI() {
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
+        Log.e(TAG, "search START | query: '$query'")
         val encoded = URLEncoder.encode(query, "UTF-8")
         val results = coroutineScope {
             (1..2).map { page ->
@@ -119,29 +175,33 @@ class Anime4iProvider : MainAPI() {
                         document.select(cardSelector).mapNotNull { it.toSearchResult() }
                     } catch (e: CancellationException) {
                         throw e
-                    } catch (_: Exception) {
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Search page $page failed", e)
                         emptyList()
                     }
                 }
             }.awaitAll().flatten()
         }
-        return results.distinctBy { it.url }
+        val final = results.distinctBy { it.url }
+        Log.e(TAG, "search END | found ${final.size} results")
+        return final
     }
 
     override suspend fun load(url: String): LoadResponse {
+        Log.e(TAG, "load START | url: '$url'")
         var document = app.get(url, headers = defaultHeaders).document
 
-        // FIXED: Extract series URL directly from the episode URL to avoid sidebar DOM parsing bugs
-        // Example: ".../supreme-god-emperor-episode-662-english-subtitles" -> ".../anime/supreme-god-emperor"
         if (url.contains("-episode-")) {
             val slug = url.substringAfter("$mainUrl/").substringBefore("-episode-").trimEnd('/')
             val seriesUrl = "$mainUrl/anime/$slug"
+            Log.e(TAG, "Episode link detected. Constructed seriesUrl: '$seriesUrl'")
             
             if (seriesUrl != url) {
                 try {
                     document = app.get(seriesUrl, headers = defaultHeaders).document
+                    Log.e(TAG, "Successfully fetched series page.")
                 } catch (e: Exception) {
-                    // Fallback to DOM parsing if URL construction fails (e.g. movies)
+                    Log.e(TAG, "Failed to fetch seriesUrl, falling back to DOM parsing", e)
                     val seriesHref = document.selectFirst(".ts-breadcrumb a[href*='/anime/']")?.attr("href")
                         ?: document.selectFirst(".infox a[href*='/anime/']")?.attr("href")
                     
@@ -158,15 +218,22 @@ class Anime4iProvider : MainAPI() {
                 ?: document.selectFirst(".thumb img, .infox .thumb img")?.attr("src")
         )
         val description = document.selectFirst(".entry-content, .infox .desc, .mindes")?.text()?.trim()
+        
+        Log.e(TAG, "load | title: '$title', poster: '$poster'")
 
         var epElements = document.select(".episodelist li, .eplister li, .episode-numbers a.episode-number")
+        Log.e(TAG, "load | found ${epElements.size} episode elements initially.")
+        
         if (epElements.isEmpty()) {
             val epPage = document.selectFirst(".episodelist li > a, .eplister li > a")?.attr("href") ?: ""
             if (epPage.isNotBlank() && epPage != url) {
                 try {
                     val doc = app.get(epPage, headers = defaultHeaders).document
                     epElements = doc.select(".episodelist li, .eplister li, .episode-numbers a.episode-number")
-                } catch (_: Exception) {}
+                    Log.e(TAG, "load | found ${epElements.size} episode elements from fallback page.")
+                } catch (e: Exception) {
+                    Log.e(TAG, "load | fallback page fetch failed", e)
+                }
             }
         }
 
@@ -192,7 +259,6 @@ class Anime4iProvider : MainAPI() {
                 Regex("""\d+(?:\.\d+)?""").findAll(episodeText).lastOrNull()?.value?.toFloatOrNull()?.toInt()
             }
 
-            // FIXED: Clean episode naming format (e.g., "1. Episode 1" instead of "1.1")
             val cleanName = if (epNum != null) "$epNum. Episode $epNum" else episodeText.trim()
 
             newEpisode(href) {
@@ -206,6 +272,8 @@ class Anime4iProvider : MainAPI() {
         }.distinctBy { it.data }
          .reversed()
          .sortedBy { it.episode ?: Int.MAX_VALUE }
+
+        Log.e(TAG, "load | parsed ${episodes.size} unique episodes.")
 
         val finalEpisodes = episodes.ifEmpty {
             listOf(
@@ -229,13 +297,15 @@ class Anime4iProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
+        Log.e(TAG, "loadLinks START | data: '$data'")
         val document = try {
             withTimeoutOrNull(PAGE_FETCH_TIMEOUT_MS) {
                 app.get(data, headers = defaultHeaders).document
             }
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.e(TAG, "loadLinks fetch failed", e)
             null
         } ?: return false
 
@@ -245,12 +315,14 @@ class Anime4iProvider : MainAPI() {
 
         val trackingCallback: (ExtractorLink) -> Unit = { link ->
             if (yieldedStreamUrls.add(link.url)) {
+                Log.e(TAG, "loadLinks | Yielding link: ${link.source} -> ${link.url}")
                 callback(link)
             }
         }
 
         val trackingSubtitleCallback: (SubtitleFile) -> Unit = { sub ->
             if (yieldedSubtitleUrls.add(sub.url)) {
+                Log.e(TAG, "loadLinks | Yielding subtitle: ${sub.url}")
                 subtitleCallback(sub)
             }
         }
@@ -266,7 +338,6 @@ class Anime4iProvider : MainAPI() {
                 finalUrl = "https://$finalUrl"
             }
 
-            // FIXED: Robust Dailymotion normalization for old and new URLs
             if (finalUrl.contains("dailymotion.com") || finalUrl.contains("dai.ly")) {
                 val videoId = Regex("""/(?:video/|embed/video/)?([a-zA-Z0-9]+)""").find(finalUrl)?.groupValues?.get(1)
                 if (videoId != null) {
@@ -281,7 +352,11 @@ class Anime4iProvider : MainAPI() {
             }
 
             val dedupUrl = finalUrl.substringBefore("?")
-            if (!extractedIframeUrls.add(dedupUrl)) return
+            if (!extractedIframeUrls.add(dedupUrl)) {
+                Log.e(TAG, "loadLinks | Skipping duplicate iframe: $dedupUrl")
+                return
+            }
+            Log.e(TAG, "loadLinks | Invoking extractor [$label]: $finalUrl")
 
             try {
                 if ("ok.ru" in finalUrl || "odnoklassniki.ru" in finalUrl) {
@@ -291,19 +366,22 @@ class Anime4iProvider : MainAPI() {
                 }
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {}
+            } catch (e: Exception) {
+                Log.e(TAG, "loadLinks | Extractor failed for $finalUrl", e)
+            }
         }
 
         val rawHtml = document.html()
-        // Updated regex to catch all Dailymotion variants
         val globalUrlRegex = Regex("""https?://(?:www\.|geo\.)?(?:ok\.ru|odnoklassniki\.ru|dailymotion\.com|dai\.ly)[^"'\s<>]+""")
         val rawMatches = globalUrlRegex.findAll(rawHtml)
             .map { it.value.replace("\\/", "/") }
             .toList()
+        Log.e(TAG, "loadLinks | Found ${rawMatches.size} raw URL matches in HTML.")
 
         val serverElements = document.select(
             "select.mirror option, .mobius option, .server-list li a[data-embed], .server-list li a[data-em], select[name='server'] option"
         )
+        Log.e(TAG, "loadLinks | Found ${serverElements.size} server dropdown elements.")
 
         val directIframeSrcs = document
             .select("#pembed iframe, #embed_holder iframe, .playerx iframe, .video-content iframe, .player-embed iframe, iframe")
@@ -311,8 +389,10 @@ class Anime4iProvider : MainAPI() {
                 val src = iframe.attr("src")
                 if (src.isNotBlank() && !src.contains("youtube", true) && !src.contains("disqus", true)) src else null
             }
+        Log.e(TAG, "loadLinks | Found ${directIframeSrcs.size} direct iframes.")
             
         val defaultEmbedBase64 = document.selectFirst(".agn-player-shell")?.attr("data-default-embed")
+        Log.e(TAG, "loadLinks | defaultEmbedBase64 is null? ${defaultEmbedBase64 == null}")
 
         coroutineScope {
             if (!defaultEmbedBase64.isNullOrBlank()) {
@@ -321,7 +401,9 @@ class Anime4iProvider : MainAPI() {
                         val decoded = String(Base64.decode(defaultEmbedBase64, Base64.DEFAULT))
                         val iframeSrc = Jsoup.parse(decoded).selectFirst("iframe")?.attr("src")
                         if (!iframeSrc.isNullOrBlank()) invokeExtractor(iframeSrc, "Default Player")
-                    } catch (_: Exception) {}
+                    } catch (e: Exception) {
+                        Log.e(TAG, "loadLinks | Base64 decode failed", e)
+                    }
                 }
             }
 
@@ -347,7 +429,8 @@ class Anime4iProvider : MainAPI() {
                             } else decoded
                         } catch (e: CancellationException) {
                             throw e
-                        } catch (_: Exception) {
+                        } catch (e: Exception) {
+                            Log.e(TAG, "loadLinks | Base64 decode failed for server option", e)
                             ""
                         }
                     }
@@ -361,6 +444,7 @@ class Anime4iProvider : MainAPI() {
             }.awaitAll()
         }
 
+        Log.e(TAG, "loadLinks END")
         return true
     }
 }
@@ -391,6 +475,7 @@ class OkRuCustom : ExtractorApi() {
     }
 
     override suspend fun getUrl(url: String, referer: String?, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit) {
+        Log.e("Anime4iDebug", "OkRuCustom getUrl called with: $url")
         try {
             val id = RE_VIDEO_ID.find(url)?.groupValues?.get(1)
                 ?: RE_MID_PARAM.find(url)?.groupValues?.get(1)
@@ -441,7 +526,9 @@ class OkRuCustom : ExtractorApi() {
                     )
                 }
             }
-        } catch (_: Exception) {}
+        } catch (e: Exception) {
+            Log.e("Anime4iDebug", "OkRuCustom failed", e)
+        }
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
