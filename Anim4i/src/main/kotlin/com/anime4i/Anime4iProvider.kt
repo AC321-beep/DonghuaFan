@@ -15,7 +15,6 @@ import org.jsoup.nodes.Element
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 
-// File-level private constant: accessible by all classes in this file
 private const val TAG = "Anime4iDebug"
 
 class Anime4iProvider : MainAPI() {
@@ -38,12 +37,15 @@ class Anime4iProvider : MainAPI() {
 
     private val cardSelector = "article.bs"
 
+    // FIX 1: Point "Latest Releases" to the dedicated catalog page for flawless pagination
     override val mainPage = mainPageOf(
-        "" to "Latest Releases",
+        "anime/?status=&type=&order=update" to "Latest Releases",
         "anime/?status=&type=&order=popular" to "Popular Today"
     )
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        Log.e(TAG, "getMainPage START | Section: '${request.name}' | Data: '${request.data}' | Page: $page")
+        
         val url = if (page == 1) {
             "$mainUrl/${request.data}"
         } else {
@@ -55,6 +57,7 @@ class Anime4iProvider : MainAPI() {
                 "$mainUrl/${path}page/$page/"
             }
         }
+        Log.e(TAG, "Final URL to fetch: $url")
 
         val document = try {
             withTimeoutOrNull(PAGE_FETCH_TIMEOUT_MS) {
@@ -62,22 +65,17 @@ class Anime4iProvider : MainAPI() {
             }
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.e(TAG, "Fetch FAILED with exception", e)
             null
         } ?: return newHomePageResponse(request.name, emptyList())
 
-        val elements = if (request.data.isEmpty() && page == 1) {
-            document.select(".listupd.normal article.bs").ifEmpty {
-                document.select(cardSelector)
-            }
-        } else {
-            document.select(cardSelector)
-        }
-
-        val items = elements
+        // Safely select all cards now that we are on a clean catalog grid
+        val items = document.select(cardSelector)
             .mapNotNull { it.toSearchResult() }
             .distinctBy { it.url }
 
+        Log.e(TAG, "Parsed ${items.size} unique items.")
         return newHomePageResponse(request.name, items)
     }
 
@@ -118,7 +116,7 @@ class Anime4iProvider : MainAPI() {
                         document.select(cardSelector).mapNotNull { it.toSearchResult() }
                     } catch (e: CancellationException) {
                         throw e
-                    } catch (_: Exception) {
+                    } catch (e: Exception) {
                         emptyList()
                     }
                 }
@@ -128,6 +126,7 @@ class Anime4iProvider : MainAPI() {
     }
 
     override suspend fun load(url: String): LoadResponse {
+        Log.e(TAG, "load START | url: '$url'")
         var document = app.get(url, headers = defaultHeaders).document
 
         if (url.contains("-episode-")) {
@@ -154,7 +153,7 @@ class Anime4iProvider : MainAPI() {
                 ?: document.selectFirst(".thumb img, .infox .thumb img")?.attr("src")
         )
         val description = document.selectFirst(".entry-content, .infox .desc, .mindes")?.text()?.trim()
-
+        
         var epElements = document.select(".episodelist li, .eplister li, .episode-numbers a.episode-number")
         if (epElements.isEmpty()) {
             val epPage = document.selectFirst(".episodelist li > a, .eplister li > a")?.attr("href") ?: ""
@@ -232,8 +231,7 @@ class Anime4iProvider : MainAPI() {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "loadLinks fetch failed", e)
-            null
+            return false
         } ?: return false
 
         val extractedIframeUrls = ConcurrentHashMap.newKeySet<String>()
@@ -242,14 +240,12 @@ class Anime4iProvider : MainAPI() {
 
         val trackingCallback: (ExtractorLink) -> Unit = { link ->
             if (yieldedStreamUrls.add(link.url)) {
-                Log.e(TAG, "loadLinks | Yielding link: ${link.source} -> ${link.url}")
                 callback(link)
             }
         }
 
         val trackingSubtitleCallback: (SubtitleFile) -> Unit = { sub ->
             if (yieldedSubtitleUrls.add(sub.url)) {
-                Log.e(TAG, "loadLinks | Yielding subtitle: ${sub.url}")
                 subtitleCallback(sub)
             }
         }
@@ -267,19 +263,12 @@ class Anime4iProvider : MainAPI() {
 
             if (finalUrl.contains("dailymotion.com") || finalUrl.contains("dai.ly")) {
                 var videoId = Regex("""[?&]video=([a-zA-Z0-9_-]+)""").find(finalUrl)?.groupValues?.get(1)
-                if (videoId == null) {
-                    videoId = Regex("""/video/([a-zA-Z0-9_-]+)""").find(finalUrl)?.groupValues?.get(1)
-                }
-                if (videoId == null) {
-                    videoId = Regex("""dai\.ly/([a-zA-Z0-9_-]+)""").find(finalUrl)?.groupValues?.get(1)
-                }
+                if (videoId == null) videoId = Regex("""/video/([a-zA-Z0-9_-]+)""").find(finalUrl)?.groupValues?.get(1)
+                if (videoId == null) videoId = Regex("""dai\.ly/([a-zA-Z0-9_-]+)""").find(finalUrl)?.groupValues?.get(1)
 
                 if (videoId != null && videoId != "geo" && videoId != "player") {
-                    finalUrl = "https://www.dailymotion.com/embed/video/$videoId"
-                } else {
-                    Log.e(TAG, "loadLinks | Invalid Dailymotion ID extracted ('$videoId') from: $finalUrl. Skipping.")
-                    return
-                }
+                    finalUrl = "https://www.dailymotion.com/video/$videoId"
+                } else return
             }
 
             if (finalUrl.contains("ok.ru") || finalUrl.contains("odnoklassniki.ru")) {
@@ -289,62 +278,47 @@ class Anime4iProvider : MainAPI() {
             }
 
             val dedupUrl = finalUrl.substringBefore("?")
-            if (!extractedIframeUrls.add(dedupUrl)) {
-                Log.e(TAG, "loadLinks | Skipping duplicate iframe: $dedupUrl")
-                return
-            }
-            Log.e(TAG, "loadLinks | Invoking extractor [$label]: $finalUrl")
+            if (!extractedIframeUrls.add(dedupUrl)) return
 
             try {
+                // FIX 2: Route to DailymotionCustom Extractor
                 if ("ok.ru" in finalUrl || "odnoklassniki.ru" in finalUrl) {
                     OkRuCustom().getUrl(finalUrl, mainUrl, trackingSubtitleCallback, trackingCallback)
+                } else if ("dailymotion.com" in finalUrl) {
+                    DailymotionCustom().getUrl(finalUrl, mainUrl, trackingSubtitleCallback, trackingCallback)
                 } else {
                     loadExtractor(finalUrl, referer = mainUrl, trackingSubtitleCallback, trackingCallback)
                 }
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Exception) {
-                Log.e(TAG, "loadLinks | Extractor failed for $finalUrl", e)
-            }
+            } catch (e: Exception) {}
         }
 
         val rawHtml = document.html()
         val globalUrlRegex = Regex("""https?://(?:www\.|geo\.)?(?:ok\.ru|odnoklassniki\.ru|dailymotion\.com|dai\.ly)[^"'\s<>]+""")
-        val rawMatches = globalUrlRegex.findAll(rawHtml)
-            .map { it.value.replace("\\/", "/") }
-            .toList()
-        Log.e(TAG, "loadLinks | Found ${rawMatches.size} raw URL matches in HTML.")
+        val rawMatches = globalUrlRegex.findAll(rawHtml).map { it.value.replace("\\/", "/") }.toList()
 
         val serverElements = document.select(
             "select.mirror option, .mobius option, .server-list li a[data-embed], .server-list li a[data-em], select[name='server'] option"
         )
-        Log.e(TAG, "loadLinks | Found ${serverElements.size} server dropdown elements.")
 
         val directIframeSrcs = document
             .select("#pembed iframe, #embed_holder iframe, .playerx iframe, .video-content iframe, .player-embed iframe, iframe")
             .mapNotNull { iframe ->
                 val src = iframe.attr("src")
-                Log.e(TAG, "loadLinks | Found direct iframe: src='$src'")
                 if (src.isNotBlank() && !src.contains("youtube", true) && !src.contains("disqus", true)) src else null
             }
-        Log.e(TAG, "loadLinks | Found ${directIframeSrcs.size} direct iframes.")
             
         val defaultEmbedBase64 = document.selectFirst(".agn-player-shell")?.attr("data-default-embed")
-        Log.e(TAG, "loadLinks | defaultEmbedBase64 is null? ${defaultEmbedBase64 == null}")
 
         coroutineScope {
             if (!defaultEmbedBase64.isNullOrBlank()) {
                 async {
                     try {
-                        Log.e(TAG, "loadLinks | defaultEmbedBase64 preview: '${defaultEmbedBase64.take(100)}'")
                         val decoded = String(Base64.decode(defaultEmbedBase64, Base64.DEFAULT))
-                        Log.e(TAG, "loadLinks | defaultEmbedBase64 decoded preview: '${decoded.take(200)}'")
                         val iframeSrc = Jsoup.parse(decoded).selectFirst("iframe")?.attr("src")
-                        Log.e(TAG, "loadLinks | defaultEmbedBase64 iframeSrc: '$iframeSrc'")
                         if (!iframeSrc.isNullOrBlank()) invokeExtractor(iframeSrc, "Default Player")
-                    } catch (e: Exception) {
-                        Log.e(TAG, "loadLinks | Base64 decode failed for defaultEmbed", e)
-                    }
+                    } catch (e: Exception) {}
                 }
             }
 
@@ -352,19 +326,12 @@ class Anime4iProvider : MainAPI() {
                 async { invokeExtractor(cleanUrl, "Raw Source") }
             }.awaitAll()
 
-            // AGGRESSIVE DEBUG: Log every single server element's raw data
-            serverElements.mapIndexed { index, server ->
+            serverElements.map { server ->
                 async {
                     val rawData = server.attr("value")
                         .ifBlank { server.attr("data-em").ifBlank { server.attr("data-embed") } }
                         .trim()
-                    
-                    Log.e(TAG, "loadLinks | Server[$index] text='${server.text().trim()}', rawData length=${rawData.length}, rawData preview='${rawData.take(100)}'")
-                    
-                    if (rawData.isBlank()) {
-                        Log.e(TAG, "loadLinks | Server[$index] SKIPPED: rawData is blank.")
-                        return@async
-                    }
+                    if (rawData.isBlank()) return@async
 
                     val iframeSrc = when {
                         rawData.startsWith("http") || rawData.startsWith("//") -> rawData
@@ -372,22 +339,15 @@ class Anime4iProvider : MainAPI() {
                             Jsoup.parse(rawData).selectFirst("iframe")?.attr("src") ?: ""
                         else -> try {
                             val decoded = String(Base64.decode(rawData, Base64.DEFAULT))
-                            Log.e(TAG, "loadLinks | Server[$index] Base64 decoded preview: '${decoded.take(200)}'")
                             if (decoded.contains("<iframe", ignoreCase = true)) {
                                 Jsoup.parse(decoded).selectFirst("iframe")?.attr("src") ?: decoded
                             } else decoded
                         } catch (e: CancellationException) {
                             throw e
-                        } catch (e: Exception) {
-                            Log.e(TAG, "loadLinks | Server[$index] Base64 decode FAILED", e)
-                            ""
-                        }
+                        } catch (e: Exception) { "" }
                     }
 
-                    Log.e(TAG, "loadLinks | Server[$index] final iframeSrc: '$iframeSrc'")
-
                     if (iframeSrc.isNotBlank()) invokeExtractor(iframeSrc, server.text().trim())
-                    else Log.e(TAG, "loadLinks | Server[$index] SKIPPED: iframeSrc is blank after parsing.")
                 }
             }.awaitAll()
 
@@ -395,8 +355,6 @@ class Anime4iProvider : MainAPI() {
                 async { invokeExtractor(src, "Direct Server") }
             }.awaitAll()
         }
-
-        Log.e(TAG, "loadLinks END")
         return true
     }
 }
@@ -404,6 +362,52 @@ class Anime4iProvider : MainAPI() {
 // ---------------------------------------------------------
 // CUSTOM EXTRACTORS
 // ---------------------------------------------------------
+
+class DailymotionCustom : ExtractorApi() {
+    override val name = "Dailymotion"
+    override val mainUrl = "https://www.dailymotion.com"
+    override val requiresReferer = false
+
+    override suspend fun getUrl(url: String, referer: String?, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit) {
+        try {
+            val videoId = url.substringAfterLast("/").substringBefore("?")
+            if (videoId.isBlank()) return
+            
+            // Bypass the web player and directly access Dailymotion's private metadata JSON API
+            val metadataUrl = "https://www.dailymotion.com/player/metadata/video/$videoId"
+            
+            val response = app.get(metadataUrl).parsedSafe<DailymotionResponse>()
+            val autoUrl = response?.qualities?.auto?.firstOrNull()?.url
+            
+            if (!autoUrl.isNullOrBlank()) {
+                // generateM3u8 will automatically map all resolutions inside the playlist
+                M3u8Helper.generateM3u8(
+                    name,
+                    autoUrl,
+                    mainUrl
+                ).forEach(callback)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Dailymotion custom extractor failed", e)
+        }
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    private data class DailymotionResponse(
+        val qualities: DailymotionQualities? = null
+    )
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    private data class DailymotionQualities(
+        val auto: List<DailymotionStream>? = null
+    )
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    private data class DailymotionStream(
+        val type: String? = null,
+        val url: String? = null
+    )
+}
 
 class OkRuCustom : ExtractorApi() {
     override val name = "OkRu"
@@ -427,7 +431,6 @@ class OkRuCustom : ExtractorApi() {
     }
 
     override suspend fun getUrl(url: String, referer: String?, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit) {
-        Log.e(TAG, "OkRuCustom getUrl called with: $url")
         try {
             val id = RE_VIDEO_ID.find(url)?.groupValues?.get(1)
                 ?: RE_MID_PARAM.find(url)?.groupValues?.get(1)
@@ -478,9 +481,7 @@ class OkRuCustom : ExtractorApi() {
                     )
                 }
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "OkRuCustom failed", e)
-        }
+        } catch (e: Exception) {}
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
