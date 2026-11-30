@@ -966,10 +966,11 @@ object ReelFrenParse {
         )
     }
 
-    private fun extractItemsFromHtml(htmlBody: String, requestedSlug: String): List<HomeItem> {
+   private fun extractItemsFromHtml(htmlBody: String, requestedSlug: String): List<HomeItem> {
         if (htmlBody.isBlank()) return emptyList()
         val unescapedBody = unescapeNextPayload(htmlBody)
         val results = mutableListOf<HomeItem>()
+        val seenIds = mutableSetOf<String>() // Enforce uniqueness during parse
 
         for (match in itemPatternRegex.findAll(unescapedBody)) {
             val o = runCatching { JSONObject(match.value) }.getOrNull() ?: continue
@@ -980,18 +981,20 @@ object ReelFrenParse {
             if (requestedSlug.isNotEmpty() && requestedSlug != "all_dramas" && provider.isNotEmpty() && provider != requestedSlug) continue
 
             if (id.isNotEmpty() && title.isNotEmpty() && !title.equals("ReelFren", ignoreCase = true)) {
-                val epCount = o.optInt("episodes").takeIf { it > 0 } ?: o.optInt("totalEpisodes").takeIf { it > 0 } ?: o.optInt("episodeCount").takeIf { it > 0 } ?: 0
-                results += HomeItem(
-                    id = id,
-                    provider = provider.ifEmpty { requestedSlug },
-                    title = title,
-                    cover = ReelFrenClient.absUrl(clean(o, "cover").ifEmpty { clean(o, "poster") }),
-                    intro = clean(o, "intro"),
-                    episodes = epCount
-                )
+                if (seenIds.add(id)) { // Only add if we haven't parsed this ID yet
+                    val epCount = o.optInt("episodes").takeIf { it > 0 } ?: o.optInt("totalEpisodes").takeIf { it > 0 } ?: o.optInt("episodeCount").takeIf { it > 0 } ?: 0
+                    results += HomeItem(
+                        id = id,
+                        provider = provider.ifEmpty { requestedSlug },
+                        title = title,
+                        cover = ReelFrenClient.absUrl(clean(o, "cover").ifEmpty { clean(o, "poster") }),
+                        intro = clean(o, "intro"),
+                        episodes = epCount
+                    )
+                }
             }
         }
-        return results.distinctBy { it.id }
+        return results
     }
 
     fun homeHtml(htmlBody: String, requestedSlug: String): List<HomeItem> {
