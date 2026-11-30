@@ -1,7 +1,6 @@
 package com.anime4i
 
 import android.util.Base64
-import android.util.Log
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
@@ -33,10 +32,9 @@ class Anime4iProvider : MainAPI() {
         "Origin" to mainUrl
     )
 
-    // Cleaned up the selector to prevent double-parsing the same cards
+    // FIXED: Only match article.bs (not div.bsx which is a child element)
     private val cardSelector = "article.bs"
 
-    // Changed "Latest Releases" to use the root URL ("") to pull direct episode cards natively
     override val mainPage = mainPageOf(
         "" to "Latest Releases",
         "anime/?status=&type=&order=popular" to "Popular Today"
@@ -66,9 +64,9 @@ class Anime4iProvider : MainAPI() {
             null
         } ?: return newHomePageResponse(request.name, emptyList())
 
-        // If requesting the root homepage, specifically isolate the "Latest Release" block 
-        // to prevent mixing it with the "Popular Today" and "Recommendation" sections
+        // FIXED: Isolate sections to prevent mixing and duplicates
         val elements = if (request.data.isEmpty() && page == 1) {
+            // Homepage: Only get "Latest Release" section to avoid duplicates from Popular/Recommendation
             document.select(".listupd.normal article.bs").ifEmpty {
                 document.select(cardSelector)
             }
@@ -76,16 +74,9 @@ class Anime4iProvider : MainAPI() {
             document.select(cardSelector)
         }
 
-        // DEBUG: Log homepage parsing
-        Log.e("Anime4i", "getMainPage: url=$url, elements found=${elements.size}")
-        elements.take(3).forEach {
-            val a = it.selectFirst("a")
-            Log.e("Anime4i", "Card: href=${a?.attr("href")}, title=${a?.attr("title")}")
-        }
-
         val items = elements
             .mapNotNull { it.toSearchResult() }
-            .distinctBy { it.url }
+            .distinctBy { it.url } // Remove any remaining duplicates
 
         return newHomePageResponse(request.name, items)
     }
@@ -137,28 +128,22 @@ class Anime4iProvider : MainAPI() {
     }
 
     override suspend fun load(url: String): LoadResponse {
-        Log.e("Anime4i", "load: url=$url")
         var document = app.get(url, headers = defaultHeaders).document
 
         // If user clicks a direct episode link, resolve the parent anime series page
-        var seriesHref: String? = null
         if (url.contains("-episode-")) {
-            // FIX: Use more specific selectors to avoid picking up sidebar links (like "Martial Universe Season 7")
-            // Only look in breadcrumb, info box, or episode list - NOT generic "a.series" which exists in sidebars
-            seriesHref = document.selectFirst(".ts-breadcrumb a[href*='/anime/']")?.attr("href")
+            // FIXED: Removed "a.series" selector. It was matching sidebar links (like "Martial Universe Season 7")
+            // Now it ONLY looks in the main content areas (breadcrumb, info box, episode list)
+            val seriesHref = document.selectFirst(".ts-breadcrumb a[href*='/anime/']")?.attr("href")
                 ?: document.selectFirst(".infox a[href*='/anime/']")?.attr("href")
                 ?: document.selectFirst(".allep a[href*='/anime/']")?.attr("href")
                 ?: document.selectFirst(".naveps .nve a[href*='/anime/']")?.attr("href")
-
-            Log.e("Anime4i", "load: isEpisode=true, resolved seriesHref=$seriesHref")
 
             if (!seriesHref.isNullOrBlank() && seriesHref != url) {
                 try {
                     document = app.get(seriesHref, headers = defaultHeaders).document
                 } catch (_: Exception) {}
             }
-        } else {
-            Log.e("Anime4i", "load: isEpisode=false")
         }
 
         val title = document.selectFirst("h1.entry-title, .infox h1")?.text()?.trim() ?: ""
@@ -167,8 +152,6 @@ class Anime4iProvider : MainAPI() {
                 ?: document.selectFirst(".thumb img, .infox .thumb img")?.attr("src")
         )
         val description = document.selectFirst(".entry-content, .infox .desc, .mindes")?.text()?.trim()
-
-        Log.e("Anime4i", "load: final title=$title, poster=$poster")
 
         // Updated selector to include the new `.episode-numbers a` layout
         var epElements = document.select(".episodelist li, .eplister li, .episode-numbers a.episode-number")
@@ -411,6 +394,7 @@ class OkRuCustom : ExtractorApi() {
             val apiUrl = "https://ok.ru/dk?cmd=videoPlayerMetadata&mid=$id"
             val json = app.post(apiUrl).parsedSafe<OkRuResponse>() ?: return
 
+            // MP4 first
             json.videos?.forEach { video ->
                 val qName = video.name?.lowercase().orEmpty()
                 val vidUrl = video.url.orEmpty()
@@ -432,6 +416,7 @@ class OkRuCustom : ExtractorApi() {
                 )
             }
 
+            // HLS fallback -> DASH fallback
             val hlsUrl = json.hlsManifestUrl.orEmpty()
             if (hlsUrl.isNotBlank() && !hlsUrl.contains("usr_login")) {
                 M3u8Helper.generateM3u8(
