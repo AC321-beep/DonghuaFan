@@ -1,6 +1,5 @@
 package com.dongsub
 
-import android.util.Log
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
@@ -13,8 +12,6 @@ import org.json.JSONObject
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
-
-private const val TAG = "DongsubDebug"
 
 class DongsubProvider : MainAPI() {
     override var mainUrl = "https://www.dongsub.net"
@@ -390,6 +387,12 @@ class DongsubProvider : MainAPI() {
                 if (u.isBlank()) return@mapNotNull null
                 val p = parseTitle(t)
                 
+                // CRITICAL FIX: Prevent the "Series Archive" page from acting as Episode 1
+                // If it lacks an episode number and the title exactly matches the series name, skip it.
+                if (p.episode == null && t.equals(seriesBase, ignoreCase = true) && candidates.size > 1) {
+                    return@mapNotNull null
+                }
+                
                 newEpisode(u) {
                     this.name = t
                     this.season = p.season
@@ -428,104 +431,69 @@ class DongsubProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        Log.e(TAG, "==== loadLinks START ====")
-        Log.e(TAG, "Fetching data URL: $data")
-        
         val doc = try {
             app.get(data, headers = defaultHeaders).document
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to fetch document: ${e.message}")
-            return false 
-        }
+        } catch (_: Exception) { return false }
 
         var handled = false
         val seen = mutableSetOf<String>()
 
         suspend fun resolve(rawUrl: String) {
-            Log.e(TAG, "resolve() called with rawUrl: $rawUrl")
             var url = rawUrl.trim().replace("\\/", "/").replace("\\\"", "").replace("&amp;", "&").trim('"', '\'', ' ')
-            
-            if (url.isBlank() || url.startsWith("about:") || url.startsWith("data:") || url.startsWith("javascript:")) {
-                Log.e(TAG, "resolve() aborting: URL is blank or invalid scheme.")
-                return
-            }
+            if (url.isBlank() || url.startsWith("about:") || url.startsWith("data:") || url.startsWith("javascript:")) return
             
             if (url.startsWith("//")) url = "https:$url"
-            else if (!url.startsWith("http")) {
-                Log.e(TAG, "resolve() aborting: URL does not start with http. ($url)")
-                return
-            }
+            else if (!url.startsWith("http")) return
             
-            if (!seen.add(url)) {
-                Log.e(TAG, "resolve() aborting: URL already seen. ($url)")
-                return
-            }
-
-            Log.e(TAG, "resolve() processing clean URL: $url")
+            if (!seen.add(url)) return
 
             if (url.contains("dailymotion.com", true) || url.contains("dai.ly", true) || url.contains("geo.dailymotion.com", true)) {
                 try {
-                    Log.e(TAG, "Routing to DailymotionCustomDong...")
                     DailymotionCustomDong().getUrl(url, mainUrl, subtitleCallback) {
-                        Log.e(TAG, "DailymotionCustomDong yielded link: ${it.url}")
                         callback(it)
                         handled = true
                     }
                 } catch (e: Exception) {
-                    Log.e(TAG, "DailymotionCustomDong crashed, falling back to native.", e)
                     loadExtractor(url, referer = mainUrl, subtitleCallback, callback)
                     handled = true
                 }
             } else {
                 try {
-                    Log.e(TAG, "Routing to native loadExtractor...")
                     loadExtractor(url, referer = mainUrl, subtitleCallback, callback)
                     handled = true
-                } catch (e: Exception) {
-                    Log.e(TAG, "Native loadExtractor crashed.", e)
-                }
+                } catch (_: Exception) {}
             }
         }
 
         // 1. Visible iframes
-        val iframes = doc.select("iframe")
-        Log.e(TAG, "Found ${iframes.size} visible iframes.")
-        iframes.forEach { iframe ->
+        doc.select("iframe").forEach { iframe ->
             val src = iframe.attr("data-litespeed-src").ifBlank { iframe.attr("data-src") }.ifBlank { iframe.attr("src") }
-            Log.e(TAG, "Visible iframe src extracted: $src")
             if (src.isNotBlank()) resolve(src)
         }
 
         // 2. Mirrors & Selectors
-        val options = doc.select("select#selectServ option[value], .mobius option[value], .mirror option[data-em]")
-        Log.e(TAG, "Found ${options.size} dropdown options.")
-        options.forEach { opt ->
+        doc.select("select#selectServ option[value], .mobius option[value], .mirror option[data-em]").forEach { opt ->
             val raw = opt.attr("value").ifBlank { opt.attr("data-em") }.trim()
-            Log.e(TAG, "Dropdown option raw value: $raw")
             if (raw.isNotBlank()) {
                 val dmId = Regex("""[?&]video=([a-zA-Z0-9_-]+)""", RegexOption.IGNORE_CASE).find(raw)?.groupValues?.getOrNull(1)
                 if (dmId != null) {
-                    Log.e(TAG, "Regex caught dmId from dropdown: $dmId")
                     resolve("https://www.dailymotion.com/video/$dmId")
                 } else if (raw.matches(Regex("""(?i)^[kx][a-z0-9_-]{6,16}$"""))) {
-                    Log.e(TAG, "Regex caught raw dmId format from dropdown: $raw")
                     resolve("https://www.dailymotion.com/video/$raw")
                 } else {
-                    Log.e(TAG, "Sending raw dropdown value to resolve.")
                     resolve(raw)
                 }
             }
         }
 
-        // 3. The Hex-Decoder Pipeline
-        Log.e(TAG, "Starting Hex-Decoder Pipeline...")
+        // 3. The Hex-Decoder Pipeline (Finds the hidden Dailymotion array)
         val hexDecodedHtml = doc.html().replace(Regex("""\\x([0-9a-fA-F]{2})""")) {
             it.groupValues[1].toIntOrNull(16)?.toChar()?.toString() ?: it.value
         }
         val htmlUnescaped = hexDecodedHtml.replace("\\/", "/").replace("\\\"", "\"").replace("&amp;", "&")
 
         val rawUrlRegex = Regex("""(?:https?:)?//[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/[^"'\s<>\\]+""")
-        val foundUrls = rawUrlRegex.findAll(htmlUnescaped)
+        rawUrlRegex.findAll(htmlUnescaped)
             .map { it.value.trimEnd('"', '\'', ')', ';', ',') }
             .filter { u ->
                 u.contains("dailymotion.com", true) || 
@@ -533,15 +501,10 @@ class DongsubProvider : MainAPI() {
                 u.contains("ok.ru", true) || 
                 u.contains("youtube.com", true) ||
                 u.contains("youtu.be", true)
-            }.distinct().toList()
-            
-        Log.e(TAG, "Hex-Decoder found ${foundUrls.size} valid target URLs.")
-        foundUrls.forEach { u ->
-            Log.e(TAG, "Hex-Decoder URL sent to resolve: $u")
-            resolve(u)
-        }
+            }.distinct().forEach { u ->
+                resolve(u)
+            }
 
-        Log.e(TAG, "==== loadLinks END ====")
         return handled
     }
 }
@@ -569,17 +532,15 @@ class DailymotionCustomDong : ExtractorApi() {
         if (videoId.isNullOrBlank()) return
         
         try {
-            // Use 'x110cm' as it is the exact player ID Dongsub uses to pass Dailymotion's domain whitelist
-            val playerReferer = "https://geo.dailymotion.com/player/x110cm.html?video=$videoId"
             val encodedEmbedder = URLEncoder.encode("https://www.dongsub.net/", "UTF-8")
             val metadataUrl = "https://www.dailymotion.com/player/metadata/video/$videoId?embedder=$encodedEmbedder&app=com.dailymotion.neon&locale=en_US&is_native_app=0"
             
+            // CRITICAL FIX: To bypass ExoPlayer 403 Forbidden (Error 2004) and age-restricted missing links
             val reqHeaders = mapOf(
-                "Referer" to playerReferer,
+                "Referer" to "https://geo.dailymotion.com/player/x110cm.html?video=$videoId",
                 "Origin"  to "https://geo.dailymotion.com",
                 "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
             )
-            // Required to bypass age-restricted anime episodes (Fixes missing links for Ep 1)
             val reqCookies = mapOf(
                 "ff" to "off",
                 "family_filter" to "off"
@@ -607,14 +568,17 @@ class DailymotionCustomDong : ExtractorApi() {
                         url = autoUrl,
                         type = ExtractorLinkType.M3U8
                     ) {
-                        // CRITICAL FIX: Must be geo.dailymotion to prevent ExoPlayer 2004 Error (403 Forbidden)
+                        // CRITICAL FIX: Explicitly set Origin and Referer inside the ExtractorLink so ExoPlayer sends them
                         this.referer = "https://geo.dailymotion.com/"
+                        this.headers = mapOf(
+                            "Origin" to "https://geo.dailymotion.com",
+                            "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+                        )
                     }
                 )
             } else {
-                // HTML Fallback
-                val htmlResponse = app.get("https://www.dailymotion.com/embed/video/$videoId")
-                val m3u8Regex = Regex(""""url":"([^"]+\.m3u8[^"]*)"""").find(htmlResponse.text)?.groupValues?.get(1)
+                val html = app.get("https://www.dailymotion.com/embed/video/$videoId").text
+                val m3u8Regex = Regex(""""url":"([^"]+\.m3u8[^"]*)"""").find(html)?.groupValues?.get(1)
                 
                 if (m3u8Regex != null) {
                     val cleanM3u8 = m3u8Regex.replace("\\/", "/")
@@ -626,6 +590,10 @@ class DailymotionCustomDong : ExtractorApi() {
                             type = ExtractorLinkType.M3U8
                         ) {
                             this.referer = "https://geo.dailymotion.com/"
+                            this.headers = mapOf(
+                                "Origin" to "https://geo.dailymotion.com",
+                                "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+                            )
                         }
                     )
                 }
