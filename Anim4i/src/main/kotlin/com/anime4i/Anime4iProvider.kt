@@ -221,8 +221,7 @@ class Anime4iProvider : MainAPI() {
                 Regex("""\d+(?:\.\d+)?""").findAll(episodeText).lastOrNull()?.value?.toFloatOrNull()?.toInt()
             }
 
-            val cleanName = if (epNum != null) "$epNum. Episode $epNum" else episodeText.trim()
-
+                val cleanName = if (epNum != null) "Episode $epNum" else episodeText.trim()
             newEpisode(href) {
                 this.name = cleanName
                 this.episode = epNum
