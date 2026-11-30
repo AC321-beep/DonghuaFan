@@ -1,7 +1,6 @@
 package com.anime4i
 
 import android.util.Base64
-import android.util.Log
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
@@ -14,8 +13,6 @@ import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
-
-private const val TAG = "Anime4iDebug"
 
 class Anime4iProvider : MainAPI() {
     override var mainUrl = "https://anime4i.com"
@@ -37,15 +34,12 @@ class Anime4iProvider : MainAPI() {
 
     private val cardSelector = "article.bs"
 
-    // FIX 1: Point "Latest Releases" to the dedicated catalog page for flawless pagination
     override val mainPage = mainPageOf(
         "anime/?status=&type=&order=update" to "Latest Releases",
         "anime/?status=&type=&order=popular" to "Popular Today"
     )
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        Log.e(TAG, "getMainPage START | Section: '${request.name}' | Data: '${request.data}' | Page: $page")
-        
         val url = if (page == 1) {
             "$mainUrl/${request.data}"
         } else {
@@ -57,7 +51,6 @@ class Anime4iProvider : MainAPI() {
                 "$mainUrl/${path}page/$page/"
             }
         }
-        Log.e(TAG, "Final URL to fetch: $url")
 
         val document = try {
             withTimeoutOrNull(PAGE_FETCH_TIMEOUT_MS) {
@@ -66,16 +59,13 @@ class Anime4iProvider : MainAPI() {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Fetch FAILED with exception", e)
             null
         } ?: return newHomePageResponse(request.name, emptyList())
 
-        // Safely select all cards now that we are on a clean catalog grid
         val items = document.select(cardSelector)
             .mapNotNull { it.toSearchResult() }
             .distinctBy { it.url }
 
-        Log.e(TAG, "Parsed ${items.size} unique items.")
         return newHomePageResponse(request.name, items)
     }
 
@@ -126,7 +116,6 @@ class Anime4iProvider : MainAPI() {
     }
 
     override suspend fun load(url: String): LoadResponse {
-        Log.e(TAG, "load START | url: '$url'")
         var document = app.get(url, headers = defaultHeaders).document
 
         if (url.contains("-episode-")) {
@@ -223,7 +212,6 @@ class Anime4iProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        Log.e(TAG, "loadLinks START | data: '$data'")
         val document = try {
             withTimeoutOrNull(PAGE_FETCH_TIMEOUT_MS) {
                 app.get(data, headers = defaultHeaders).document
@@ -281,7 +269,6 @@ class Anime4iProvider : MainAPI() {
             if (!extractedIframeUrls.add(dedupUrl)) return
 
             try {
-                // FIX 2: Route to DailymotionCustom Extractor
                 if ("ok.ru" in finalUrl || "odnoklassniki.ru" in finalUrl) {
                     OkRuCustom().getUrl(finalUrl, mainUrl, trackingSubtitleCallback, trackingCallback)
                 } else if ("dailymotion.com" in finalUrl) {
@@ -384,7 +371,17 @@ class DailymotionCustom : ExtractorApi() {
             val autoUrl = response?.qualities?.auto?.firstOrNull()?.url
             
             if (!autoUrl.isNullOrBlank()) {
-                M3u8Helper.generateM3u8(name, autoUrl, mainUrl).forEach(callback)
+                // Yield the master playlist directly so ExoPlayer can handle the split audio/video natively
+                callback(
+                    newExtractorLink(
+                        name = name,
+                        source = "$name Auto",
+                        url = autoUrl,
+                        type = ExtractorLinkType.M3U8
+                    ) {
+                        this.referer = mainUrl
+                    }
+                )
             } else {
                 // Method 2: HTML Fallback if API is blocked, age-restricted, or returns empty
                 val html = app.get("https://www.dailymotion.com/embed/video/$videoId").text
@@ -392,14 +389,20 @@ class DailymotionCustom : ExtractorApi() {
                 
                 if (m3u8Regex != null) {
                     val cleanM3u8 = m3u8Regex.replace("\\/", "/")
-                    M3u8Helper.generateM3u8(name, cleanM3u8, mainUrl).forEach(callback)
-                } else {
-                    Log.e("Anime4iDebug", "DailymotionCustom | Both API and HTML fallback failed for: $videoId")
+                    // Yield the master playlist directly
+                    callback(
+                        newExtractorLink(
+                            name = name,
+                            source = "$name Auto",
+                            url = cleanM3u8,
+                            type = ExtractorLinkType.M3U8
+                        ) {
+                            this.referer = mainUrl
+                        }
+                    )
                 }
             }
-        } catch (e: Exception) {
-            Log.e("Anime4iDebug", "DailymotionCustom failed", e)
-        }
+        } catch (e: Exception) {}
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
