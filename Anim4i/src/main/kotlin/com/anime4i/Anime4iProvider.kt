@@ -8,7 +8,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
@@ -24,8 +23,7 @@ class Anime4iProvider : MainAPI() {
     override val supportedTypes = setOf(TvType.Anime, TvType.Movie, TvType.AsianDrama)
 
     private companion object {
-        const val PAGE_FETCH_TIMEOUT_MS = 20_000L  // Increased from 15s
-        const val MAX_RETRIES = 2
+        const val PAGE_FETCH_TIMEOUT_MS = 15_000L
     }
 
     private val defaultHeaders = mapOf(
@@ -34,35 +32,15 @@ class Anime4iProvider : MainAPI() {
         "Origin" to mainUrl
     )
 
-    // FIXED: Only match article.bs (not div.bsx which is a child element)
-    private val cardSelector = "article.bs"
+    // Direct selector for the link element itself - avoids parent/child confusion
+    private val cardLinkSelector = "article.bs div.bsx > a"
 
-    // Changed "Latest Releases" to use the root URL ("") to pull direct episode cards natively
     override val mainPage = mainPageOf(
         "" to "Latest Releases",
         "anime/?status=&type=&order=popular" to "Popular Today"
     )
 
-    // NEW: Retry logic for reliability
-    private suspend fun fetchWithRetry(url: String, retries: Int = MAX_RETRIES): org.jsoup.nodes.Document? {
-        for (attempt in 0..retries) {
-            try {
-                val doc = withTimeoutOrNull(PAGE_FETCH_TIMEOUT_MS) {
-                    app.get(url, headers = defaultHeaders).document
-                }
-                if (doc != null) return doc
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (attempt == retries) return null
-                delay(1000L * (attempt + 1))  // Exponential backoff
-            }
-        }
-        return null
-    }
-
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        // Fix WordPress pagination formatting to prevent 404s, redirect loops, and CF blocks
         val url = if (page == 1) {
             "$mainUrl/${request.data}"
         } else {
@@ -75,16 +53,23 @@ class Anime4iProvider : MainAPI() {
             }
         }
 
-        val document = fetchWithRetry(url) ?: return newHomePageResponse(request.name, emptyList())
+        val document = try {
+            withTimeoutOrNull(PAGE_FETCH_TIMEOUT_MS) {
+                app.get(url, headers = defaultHeaders).document
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        } ?: return newHomePageResponse(request.name, emptyList())
 
-        // If requesting the root homepage, specifically isolate the "Latest Release" block 
-        // to prevent mixing it with the "Popular Today" and "Recommendation" sections
+        // For root homepage, isolate Latest Release section only
         val elements = if (request.data.isEmpty() && page == 1) {
-            document.select(".listupd.normal article.bs").ifEmpty {
-                document.select(cardSelector)
+            document.select(".listupd.normal article.bs div.bsx > a").ifEmpty {
+                document.select(cardLinkSelector)
             }
         } else {
-            document.select(cardSelector)
+            document.select(cardLinkSelector)
         }
 
         val items = elements
@@ -95,13 +80,12 @@ class Anime4iProvider : MainAPI() {
     }
 
     private fun Element.toSearchResult(): AnimeSearchResponse? {
-        val a = this.selectFirst("a") ?: return null
-        val title = a.attr("title").ifEmpty { 
-            this.selectFirst(".tt h2, .tt")?.text() ?: "" 
-        }.trim()
-        if (title.isBlank()) return null
+        // This function is now called on the <a> tag directly, not the article
+        val href = fixUrlNull(this.attr("href")) ?: return null
+        val title = this.attr("title").ifBlank {
+            this.selectFirst(".tt h2, .tt")?.text()?.trim() ?: ""
+        }.ifBlank { return null }
 
-        val href = fixUrlNull(a.attr("href")) ?: return null
         val posterUrl = fixUrlNull(
             this.selectFirst("img")?.let { img ->
                 img.attr("data-src").ifEmpty { 
@@ -128,8 +112,8 @@ class Anime4iProvider : MainAPI() {
                 async {
                     try {
                         val url = if (page == 1) "$mainUrl/?s=$encoded" else "$mainUrl/page/$page/?s=$encoded"
-                        val document = fetchWithRetry(url) ?: return@async emptyList()
-                        document.select(cardSelector).mapNotNull { it.toSearchResult() }
+                        val document = app.get(url, headers = defaultHeaders).document
+                        document.select(cardLinkSelector).mapNotNull { it.toSearchResult() }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (_: Exception) {
@@ -142,7 +126,7 @@ class Anime4iProvider : MainAPI() {
     }
 
     override suspend fun load(url: String): LoadResponse {
-        var document = fetchWithRetry(url) ?: throw Exception("Failed to load page")
+        var document = app.get(url, headers = defaultHeaders).document
 
         // If user clicks a direct episode link, resolve the parent anime series page
         if (url.contains("-episode-")) {
@@ -152,7 +136,7 @@ class Anime4iProvider : MainAPI() {
 
             if (!seriesHref.isNullOrBlank() && seriesHref != url) {
                 try {
-                    document = fetchWithRetry(seriesHref) ?: document
+                    document = app.get(seriesHref, headers = defaultHeaders).document
                 } catch (_: Exception) {}
             }
         }
@@ -164,42 +148,26 @@ class Anime4iProvider : MainAPI() {
         )
         val description = document.selectFirst(".entry-content, .infox .desc, .mindes")?.text()?.trim()
 
-        // Updated selector to include the new `.episode-numbers a` layout
-        var epElements = document.select(".episodelist li, .eplister li, .episode-numbers a.episode-number")
-        if (epElements.isEmpty()) {
+        var epListElements = document.select(".episodelist li, .eplister li")
+        if (epListElements.isEmpty()) {
             val epPage = document.selectFirst(".episodelist li > a, .eplister li > a")?.attr("href") ?: ""
             if (epPage.isNotBlank() && epPage != url) {
                 try {
-                    val doc = fetchWithRetry(epPage)
-                    if (doc != null) {
-                        epElements = doc.select(".episodelist li, .eplister li, .episode-numbers a.episode-number")
-                    }
+                    val doc = app.get(epPage, headers = defaultHeaders).document
+                    epListElements = doc.select(".episodelist li, .eplister li")
                 } catch (_: Exception) {}
             }
         }
 
-        val episodes = epElements.mapNotNull { info ->
-            val isNewLayout = info.tagName() == "a"
-            val aTag = if (isNewLayout) info else info.selectFirst("a")
-            val href = aTag?.attr("href") ?: return@mapNotNull null
-            
-            val episodeText = if (isNewLayout) {
-                aTag.attr("title").ifBlank { "Episode ${aTag.text()}" }
-            } else {
-                info.selectFirst(".epl-num")?.text()
-                    ?: info.selectFirst(".epl-title")?.text()
-                    ?: info.selectFirst("a span")?.text()
-                    ?: "Episode"
-            }
-            
-            val dateText = if (!isNewLayout) info.selectFirst(".epl-date, .date, .time")?.text()?.trim() else null
+        val episodes = epListElements.mapNotNull { info ->
+            val href = info.selectFirst("a")?.attr("href") ?: return@mapNotNull null
+            val episodeText = info.selectFirst(".epl-num")?.text()
+                ?: info.selectFirst(".epl-title")?.text()
+                ?: info.selectFirst("a span")?.text()
+                ?: "Episode"
+            val dateText = info.selectFirst(".epl-date, .date, .time")?.text()?.trim()
 
-            // Prioritize data-num attribute if it exists, otherwise regex the title
-            val epNum = if (isNewLayout && info.hasAttr("data-num")) {
-                info.attr("data-num").toFloatOrNull()?.toInt()
-            } else {
-                Regex("""\d+(?:\.\d+)?""").findAll(episodeText).lastOrNull()?.value?.toFloatOrNull()?.toInt()
-            }
+            val epNum = Regex("""\d+(?:\.\d+)?""").findAll(episodeText).lastOrNull()?.value?.toFloatOrNull()?.toInt()
 
             newEpisode(href) {
                 this.name = episodeText.trim()
@@ -235,7 +203,15 @@ class Anime4iProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val document = fetchWithRetry(data) ?: return false
+        val document = try {
+            withTimeoutOrNull(PAGE_FETCH_TIMEOUT_MS) {
+                app.get(data, headers = defaultHeaders).document
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        } ?: return false
 
         val extractedIframeUrls = ConcurrentHashMap.newKeySet<String>()
         val yieldedStreamUrls = ConcurrentHashMap.newKeySet<String>()
@@ -264,7 +240,6 @@ class Anime4iProvider : MainAPI() {
                 finalUrl = "https://$finalUrl"
             }
 
-            // Normalize new geo.dailymotion.com URLs so the native extractor recognizes them
             if (finalUrl.contains("geo.dailymotion.com")) {
                 val videoId = Regex("""[?&]video=([a-zA-Z0-9_-]+)""").find(finalUrl)?.groupValues?.get(1)
                 if (videoId != null) {
@@ -293,7 +268,6 @@ class Anime4iProvider : MainAPI() {
         }
 
         val rawHtml = document.html()
-        // Added geo. matching to regex
         val globalUrlRegex = Regex("""https?://(?:www\.|geo\.)?(?:ok\.ru|odnoklassniki\.ru|dailymotion\.com|dai\.ly)[^"'\s<>]+""")
         val rawMatches = globalUrlRegex.findAll(rawHtml)
             .map { it.value.replace("\\/", "/") }
@@ -310,7 +284,6 @@ class Anime4iProvider : MainAPI() {
                 if (src.isNotBlank() && !src.contains("youtube", true) && !src.contains("disqus", true)) src else null
             }
             
-        // Extra fallback: Extract from base64 data-default-embed parameter present on the new player shell
         val defaultEmbedBase64 = document.selectFirst(".agn-player-shell")?.attr("data-default-embed")
 
         coroutineScope {
