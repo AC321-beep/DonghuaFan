@@ -454,7 +454,6 @@ class DongsubProvider : MainAPI() {
                         handled = true
                     }
                 } catch (e: Exception) {
-                    // Fallback to internal extractor if custom fails
                     loadExtractor(url, referer = mainUrl, subtitleCallback, callback)
                     handled = true
                 }
@@ -583,7 +582,17 @@ class DongsubProvider : MainAPI() {
             masterText.contains("EXT-X-MEDIA:TYPE=AUDIO", ignoreCase = true)
 
         if (hasSeparateAudio) {
-            callback(ExtractorLink("Dailymotion", "Dailymotion", masterUrl, "https://geo.dailymotion.com/", Qualities.Unknown.value, true))
+            callback(
+                newExtractorLink(
+                    source = "Dailymotion",
+                    name = "Dailymotion",
+                    url = masterUrl,
+                    type = ExtractorLinkType.M3U8
+                ) {
+                    this.referer = "https://geo.dailymotion.com/"
+                    this.quality = Qualities.Unknown.value
+                }
+            )
             return
         }
 
@@ -599,7 +608,17 @@ class DongsubProvider : MainAPI() {
         if (generated.isNotEmpty()) {
             generated.forEach { callback(it) }
         } else {
-            callback(ExtractorLink("Dailymotion", "Dailymotion", masterUrl, "https://geo.dailymotion.com/", Qualities.Unknown.value, true))
+            callback(
+                newExtractorLink(
+                    source = "Dailymotion",
+                    name = "Dailymotion",
+                    url = masterUrl,
+                    type = ExtractorLinkType.M3U8
+                ) {
+                    this.referer = "https://geo.dailymotion.com/"
+                    this.quality = Qualities.Unknown.value
+                }
+            )
         }
     }
 }
