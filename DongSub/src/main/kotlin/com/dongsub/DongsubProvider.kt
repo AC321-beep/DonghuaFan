@@ -32,30 +32,17 @@ class DongsubProvider : MainAPI() {
     )
 
     private companion object {
-        const val FEED_LIMIT = 100
+        const val FEED_LIMIT = 500
         val GENERIC_LABELS = setOf(
             "donghua", "anime", "episode", "episodes", "series",
             "movie", "movies", "ongoing", "completed", "ova", "ona"
         )
     }
 
-    // ═══════════════════════════════════════════════════════════════════
-    //  Pagination state
-    //
-    //  Blogger label pages advance ONLY via the `updated-max` cursor
-    //  embedded in the "older posts" link. `?start=N` is ignored on
-    //  label pages, so we must walk 1 → 2 → 3 sequentially and cache
-    //  every hop.
-    // ═══════════════════════════════════════════════════════════════════
-
     private val pageLock = Mutex()
-    // URL of each page (from the previous page's older-link).
     private val pageUrls = mutableMapOf<Int, String>()
-    // Parsed + deduped result per page, so re-requests are free.
     private val builtPages = mutableMapOf<Int, PageCache>()
     private var highestBuiltPage = 0
-
-    // Global dedup across pages. Cleared on page-1 refresh.
     private val globallySeenSeries = mutableSetOf<String>()
 
     private data class PageCache(
@@ -64,7 +51,7 @@ class DongsubProvider : MainAPI() {
     )
 
     // ═══════════════════════════════════════════════════════════════════
-    //  Title parsing / normalization
+    //  Title parsing & Aggressive Deduplication
     // ═══════════════════════════════════════════════════════════════════
 
     private data class ParsedTitle(
@@ -75,47 +62,45 @@ class DongsubProvider : MainAPI() {
 
     private fun parseTitle(raw: String): ParsedTitle {
         var s = raw.trim()
-            .replace(Regex("(?i)\\s*Subtitles?\\s*$"), "")
-            .trim()
+
+        // 1. Strip resolution, source, and sub/dub tags
+        s = s.replace(Regex("(?i)\\b(?:Subtitles?|Sub|Dub|Raw|480p|720p|1080p|2160p|4K|UHD|HD|SD|BluRay|WEB[- ]?DL|Good Sub)\\b"), "")
+        // Strip bracketed info like [1080p] or (Eng Sub) at the end of the string
+        s = s.replace(Regex("\\s*[\\[(][^\\])]*[\\])]\\s*$"), "")
 
         var episode: Int? = null
-        Regex("(?i)\\s*(?:Episode|Eps\\.?|Ep\\.?)\\s*(\\d+)").find(s)?.let { m ->
+        // 2. Explicit episode markers (e.g. Episode 12, Ep 12, Eps.12, #12)
+        Regex("(?i)(?:Episode|Eps?\\.?|Ep\\.?|#)\\s*(\\d+)(?:\\s*-\\s*(?:END|End))?").find(s)?.let { m ->
             episode = m.groupValues[1].toIntOrNull()
             s = s.removeRange(m.range.first, m.range.last + 1)
         }
+        
+        // 3. Fallback: Catch trailing number with hyphen (e.g. "One Piece - 1085")
+        if (episode == null) {
+            Regex("(?i)\\s+-\\s*(\\d+)\\s*$").find(s)?.let { m ->
+                episode = m.groupValues[1].toIntOrNull()
+                s = s.removeRange(m.range.first, m.range.last + 1)
+            }
+        }
 
         var season: Int? = null
-        Regex("(?i)\\s*[(\\[]?\\s*\\b(?:Final\\s+)?Season\\s*(\\d+)\\s*[)\\]]?\\b").find(s)?.let { m ->
+        // 4. Season markers (e.g. Season 2, S2, Final Season 4)
+        Regex("(?i)[(\\[]?\\s*(?:Final\\s+)?(?:Season|S)\\s*(\\d+)\\s*[)\\]]?").find(s)?.let { m ->
             season = m.groupValues[1].toIntOrNull()
             s = s.removeRange(m.range.first, m.range.last + 1)
         }
 
-        val base = s.replace(Regex("\\s*[-–:,]\\s*$"), "")
+        // 5. Clean trailing separators left behind (dashes, colons, pipes)
+        val base = s.replace(Regex("\\s*[-–:,|]+\\s*$"), "")
             .replace(Regex("\\s+"), " ")
             .trim()
 
         return ParsedTitle(base.ifBlank { raw.trim() }, season, episode)
     }
 
-    private fun pad(n: Int, w: Int) = n.toString().padStart(w, '0')
-
-    private fun buildEpName(p: ParsedTitle, fallback: String): String = when {
-        p.season != null && p.episode != null -> "S${pad(p.season, 2)} E${pad(p.episode, 3)}"
-        p.season != null -> "S${pad(p.season, 2)}"
-        p.episode != null -> "Episode ${p.episode}"
-        else -> fallback
-    }
-
+    // Unified key to strictly group all variations of the same show
     private fun seriesKey(name: String): String {
-        var s = name.trim()
-        s = s.replace(Regex("(?i)\\b(?:Subtitles?|Sub|Dub|Raw)\\b"), "")
-        s = s.replace(Regex("(?i)\\s*(?:Episode|Eps?\\.?|Ep\\.?)\\s*\\d+.*$"), "")
-        s = s.replace(Regex("(?i)\\s*[(\\[]?\\s*(?:Final\\s+)?(?:Season|S)\\s*\\d+\\s*[)\\]]?"), "")
-        s = s.replace(Regex("(?i)\\b(?:480p|720p|1080p|2160p|4K|UHD|HD|SD|BluRay|WEB[- ]?DL)\\b"), "")
-        s = s.replace(Regex("\\s*[\\[(][^\\])]*[\\])]\\s*$"), "")
-        s = s.replace(Regex("(?i)\\s*[-–:,]\\s*(?:Good\\s+)?Sub\\s*$"), "")
-        s = s.replace(Regex("\\s+"), " ").trim()
-        return s.lowercase().replace(Regex("[^a-z0-9]"), "")
+        return parseTitle(name).base.lowercase().replace(Regex("[^a-z0-9]"), "")
     }
 
     private fun canonicalUrl(url: String): String =
@@ -150,9 +135,6 @@ class DongsubProvider : MainAPI() {
             }
         }
 
-        // Walk forward, caching each hop. Fast if we already walked.
-        // On the very first visit to a given page this costs `page - highest`
-        // requests; on every later visit it costs zero.
         while (true) {
             val next = pageLock.withLock {
                 if (highestBuiltPage >= page) return@withLock null
@@ -173,7 +155,9 @@ class DongsubProvider : MainAPI() {
 
             pageLock.withLock {
                 val items = parseCards(doc)
+                    // The magic happens here: skips episodes of a show we've already shown
                     .filter { globallySeenSeries.add(seriesKey(it.name)) }
+                    
                 builtPages[next] = PageCache(items, !nextUrl.isNullOrBlank())
                 if (!nextUrl.isNullOrBlank()) pageUrls[next + 1] = nextUrl
                 highestBuiltPage = next
@@ -217,6 +201,7 @@ class DongsubProvider : MainAPI() {
 
         val parsed = parseTitle(title)
 
+        // Using `parsed.base` ensures the card shows "One Piece" instead of "One Piece Ep 1000"
         return newAnimeSearchResponse(parsed.base.ifBlank { title }, href, TvType.Anime) {
             this.posterUrl = poster
             addSub(epNum ?: parsed.episode)
@@ -254,6 +239,7 @@ class DongsubProvider : MainAPI() {
 
                 val parsed = parseTitle(title)
 
+                // Using `parsed.base` ensures search results group under the clean show name
                 out.add(newAnimeSearchResponse(parsed.base.ifBlank { title }, href, TvType.Anime) {
                     this.posterUrl = thumb
                     addSub(parsed.episode)
@@ -290,6 +276,7 @@ class DongsubProvider : MainAPI() {
 
         (feedDeferred.await() + htmlDeferred.await())
             .distinctBy { canonicalUrl(it.url) }
+            // Collapses identical base titles (e.g. 10 episodes of "Show" into 1 result)
             .distinctBy { seriesKey(it.name) }
             .sortedWith(compareBy(
                 { !it.name.equals(q, ignoreCase = true) },
@@ -329,7 +316,6 @@ class DongsubProvider : MainAPI() {
             val feed = root.optJSONObject("feed") ?: return emptyList()
             val entries = feed.optJSONArray("entry") ?: return emptyList()
             val result = mutableListOf<Pair<String, String>>()
-            val seen = mutableSetOf<String>()
             for (i in 0 until entries.length()) {
                 val entry = entries.getJSONObject(i)
                 val title = entry.optJSONObject("title")?.optString("\$t") ?: continue
@@ -341,9 +327,9 @@ class DongsubProvider : MainAPI() {
                         href = link.optString("href"); break
                     }
                 }
-                if (!href.isNullOrBlank() && href.contains("dongsub.net")
-                    && seen.add(canonicalUrl(href))
-                ) result.add(title to href)
+                if (!href.isNullOrBlank() && href.contains("dongsub.net")) {
+                    result.add(title to href)
+                }
             }
             result
         } catch (_: Exception) { emptyList() }
@@ -364,16 +350,6 @@ class DongsubProvider : MainAPI() {
                 "?alt=json&q=$encoded&max-results=$FEED_LIMIT&orderby=published"
         return try {
             feedEntriesToPairs(app.get(url, headers = defaultHeaders).text)
-        } catch (_: Exception) { emptyList() }
-    }
-
-    private suspend fun fetchLabelPage(labelOrHref: String): List<AnimeSearchResponse> {
-        val base = if (labelOrHref.startsWith("http")) labelOrHref
-        else "$mainUrl/search/label/${labelOrHref.replace(" ", "%20")}"
-        val url = if (base.contains("?")) "$base&max-results=$FEED_LIMIT"
-        else "$base?&max-results=$FEED_LIMIT"
-        return try {
-            parseCards(app.get(url, headers = defaultHeaders).document)
         } catch (_: Exception) { emptyList() }
     }
 
@@ -407,55 +383,38 @@ class DongsubProvider : MainAPI() {
             }
             sJob.await() to lJob.await()
         }
+        
         val candidates = (searchCandidates + labelCandidates).toMutableList()
+        val baseKey = seriesKey(seriesBase)
 
-        val distinctUrls = candidates.asSequence()
-            .map { canonicalUrl(it.second) }.toHashSet().size
-        if (distinctUrls < 2 && anchor != null) {
-            val (label, href) = anchor
-            fetchLabelPage(href ?: label).forEach { candidates.add(it.name to it.url) }
-        }
-
-        val exact = candidates.filter { (t, _) ->
-            parseTitle(t).base.equals(seriesBase, ignoreCase = true)
-        }
-        val chosen = when {
-            exact.isNotEmpty() -> exact
-            seriesBase.length < 3 -> emptyList()
-            else -> candidates.filter { (t, _) ->
-                val b = parseTitle(t).base
-                b.isNotBlank() &&
-                        (b.contains(seriesBase, ignoreCase = true) ||
-                                seriesBase.contains(b, ignoreCase = true))
+        // Strict grouping into a unified Episode list
+        val episodes = candidates.asSequence()
+            .filter { (t, _) ->
+                val candidateKey = seriesKey(t)
+                candidateKey == baseKey || 
+                (baseKey.length > 3 && (candidateKey.contains(baseKey) || baseKey.contains(candidateKey)))
             }
-        }
-
-        val seenUrls = mutableSetOf<String>()
-        val seenEpKeys = mutableSetOf<String>()
-        val seenNames = mutableSetOf<String>()
-        val episodes = mutableListOf<Episode>()
-
-        for ((t, u) in chosen) {
-            if (u.isBlank()) continue
-            if (!seenUrls.add(canonicalUrl(u))) continue
-
-            val p = parseTitle(t)
-            if (p.episode != null) {
-                val epKey = "${p.season ?: 1}:${p.episode}"
-                if (!seenEpKeys.add(epKey)) continue
+            .distinctBy { canonicalUrl(it.second) }
+            .mapNotNull { (t, u) ->
+                if (u.isBlank()) return@mapNotNull null
+                val p = parseTitle(t)
+                
+                newEpisode(u) {
+                    this.name = t // Leave original title inside the list so they know if it's an OVA
+                    this.season = p.season
+                    this.episode = p.episode
+                }
             }
-            val displayName = buildEpName(p, t)
-            val nameKey = displayName.lowercase().replace(Regex("[^a-z0-9]"), "")
-            if (!seenNames.add(nameKey)) continue
+            .distinctBy { ep -> "${ep.season ?: 1}-${ep.episode ?: ep.name}" }
+            .toMutableList()
 
-            episodes.add(newEpisode(u) {
-                this.name = displayName
-                this.season = p.season
-                this.episode = p.episode
+        if (episodes.isEmpty()) {
+            episodes.add(newEpisode(url) { 
+                this.name = rawTitle 
+                this.season = parsedPage.season
+                this.episode = parsedPage.episode
             })
         }
-
-        if (episodes.isEmpty()) episodes.add(newEpisode(url) { this.name = rawTitle })
 
         val sorted = episodes.sortedWith(
             compareBy<Episode> { it.season ?: 1 }.thenBy { it.episode ?: 0 }
