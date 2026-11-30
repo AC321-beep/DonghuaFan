@@ -12,6 +12,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 class Anime4iProvider : MainAPI() {
@@ -23,7 +25,8 @@ class Anime4iProvider : MainAPI() {
     override val supportedTypes = setOf(TvType.Anime, TvType.Movie, TvType.AsianDrama)
 
     private companion object {
-        const val PAGE_FETCH_TIMEOUT_MS = 15_000L
+        const val PAGE_FETCH_TIMEOUT_MS = 20_000L  // Increased from 15s
+        const val MAX_RETRIES = 2
     }
 
     private val defaultHeaders = mapOf(
@@ -32,7 +35,12 @@ class Anime4iProvider : MainAPI() {
         "Origin" to mainUrl
     )
 
-    private val cardSelector = "article.bs, div.bsx"
+    // Fixed: More specific selector - only match article.bs (not div.bsx which is a child)
+    private val cardSelector = "article.bs"
+    
+    // Section-specific selectors for homepage parsing
+    private val latestSectionSelector = "div.listupd.normal div.excstf article.bs"
+    private val popularSectionSelector = "div.listupd.popularslider div.popconslide article.bs"
 
     override val mainPage = mainPageOf(
         "anime/?status=&type=&order=update" to "Latest Releases",
@@ -42,15 +50,7 @@ class Anime4iProvider : MainAPI() {
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val url = "$mainUrl/${request.data}&page=$page"
 
-        val document = try {
-            withTimeoutOrNull(PAGE_FETCH_TIMEOUT_MS) {
-                app.get(url, headers = defaultHeaders).document
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            null
-        } ?: return newHomePageResponse(request.name, emptyList())
+        val document = fetchWithRetry(url) ?: return newHomePageResponse(request.name, emptyList())
 
         val items = document.select(cardSelector)
             .mapNotNull { it.toSearchResult() }
@@ -59,15 +59,40 @@ class Anime4iProvider : MainAPI() {
         return newHomePageResponse(request.name, items)
     }
 
+    // New: Retry logic for reliability
+    private suspend fun fetchWithRetry(url: String, retries: Int = MAX_RETRIES): org.jsoup.nodes.Document? {
+        for (attempt in 0..retries) {
+            try {
+                val doc = withTimeoutOrNull(PAGE_FETCH_TIMEOUT_MS) {
+                    app.get(url, headers = defaultHeaders).document
+                }
+                if (doc != null) return doc
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (attempt == retries) return null
+                // Wait before retry
+                kotlinx.coroutines.delay(1000L * (attempt + 1))
+            }
+        }
+        return null
+    }
+
     private fun Element.toSearchResult(): AnimeSearchResponse? {
         val a = this.selectFirst("a") ?: return null
-        val title = a.attr("title").ifEmpty { this.selectFirst(".tt h2, .tt")?.text() ?: "" }.trim()
+        val title = a.attr("title").ifEmpty { 
+            this.selectFirst(".tt h2, .tt")?.text() ?: "" 
+        }.trim()
         if (title.isBlank()) return null
 
         val href = fixUrlNull(a.attr("href")) ?: return null
         val posterUrl = fixUrlNull(
             this.selectFirst("img")?.let { img ->
-                img.attr("data-src").ifEmpty { img.attr("src") }.ifEmpty { img.attr("data-lazy-src") }
+                img.attr("data-src").ifEmpty { 
+                    img.attr("src").ifEmpty { 
+                        img.attr("data-lazy-src") 
+                    } 
+                }
             }
         )
 
@@ -87,7 +112,7 @@ class Anime4iProvider : MainAPI() {
                 async {
                     try {
                         val url = if (page == 1) "$mainUrl/?s=$encoded" else "$mainUrl/page/$page/?s=$encoded"
-                        val document = app.get(url, headers = defaultHeaders).document
+                        val document = fetchWithRetry(url) ?: return@async emptyList()
                         document.select(cardSelector).mapNotNull { it.toSearchResult() }
                     } catch (e: CancellationException) {
                         throw e
@@ -101,7 +126,7 @@ class Anime4iProvider : MainAPI() {
     }
 
     override suspend fun load(url: String): LoadResponse {
-        var document = app.get(url, headers = defaultHeaders).document
+        var document = fetchWithRetry(url) ?: throw Exception("Failed to load page")
 
         // If user clicks a direct episode link, resolve the parent anime series page
         if (url.contains("-episode-")) {
@@ -111,7 +136,7 @@ class Anime4iProvider : MainAPI() {
 
             if (!seriesHref.isNullOrBlank() && seriesHref != url) {
                 try {
-                    document = app.get(seriesHref, headers = defaultHeaders).document
+                    document = fetchWithRetry(seriesHref) ?: document
                 } catch (_: Exception) {}
             }
         }
@@ -128,28 +153,52 @@ class Anime4iProvider : MainAPI() {
             val epPage = document.selectFirst(".episodelist li > a, .eplister li > a")?.attr("href") ?: ""
             if (epPage.isNotBlank() && epPage != url) {
                 try {
-                    val doc = app.get(epPage, headers = defaultHeaders).document
-                    epListElements = doc.select(".episodelist li, .eplister li")
+                    val doc = fetchWithRetry(epPage)
+                    if (doc != null) {
+                        epListElements = doc.select(".episodelist li, .eplister li")
+                    }
                 } catch (_: Exception) {}
             }
         }
 
-        val episodes = epListElements.mapNotNull { info ->
-            val href = info.selectFirst("a")?.attr("href") ?: return@mapNotNull null
+        data class OrderedEpisode(val ep: Episode, val number: Double?, val date: Long?, val index: Int)
+
+        val entries = epListElements.mapIndexedNotNull { index, info ->
+            val href = info.selectFirst("a")?.attr("href") ?: return@mapIndexedNotNull null
             val episodeText = info.selectFirst(".epl-num")?.text()
                 ?: info.selectFirst(".epl-title")?.text()
                 ?: info.selectFirst("a span")?.text()
                 ?: "Episode"
             val dateText = info.selectFirst(".epl-date, .date, .time")?.text()?.trim()
 
-            newEpisode(href) {
-                this.name = episodeText.trim()
-                this.posterUrl = poster
-                if (!dateText.isNullOrBlank()) {
-                    this.description = dateText
-                }
+            val name = episodeText.trim()
+            val number = parseEpisodeNumber(fixUrl(href), name)
+
+            OrderedEpisode(
+                ep = newEpisode(href) {
+                    this.name = name
+                    this.posterUrl = poster
+                    this.episode = number?.toInt()
+                    if (!dateText.isNullOrBlank()) this.description = dateText
+                },
+                number = number,
+                date = parseReleaseDate(dateText),
+                index = index
+            )
+        }.distinctBy { it.ep.data }
+
+        val episodes = entries.sortedWith { a, b ->
+            when {
+                a.number != null && b.number != null -> a.number.compareTo(b.number)
+                    .takeIf { it != 0 } ?: compareValuesBy(a, b) { it.date ?: Long.MAX_VALUE }
+                a.date != null && b.date != null -> a.date.compareTo(b.date)
+                a.number != null -> -1
+                b.number != null -> 1
+                a.date != null -> -1
+                b.date != null -> 1
+                else -> a.index.compareTo(b.index)
             }
-        }.distinctBy { it.data }.reversed()
+        }.map { it.ep }
 
         val finalEpisodes = episodes.ifEmpty {
             listOf(
@@ -167,21 +216,41 @@ class Anime4iProvider : MainAPI() {
         }
     }
 
+    // Episode ordering helpers
+    private val hrefEpNumRegex = Regex("""-episode[-\s]*(\d+(?:\.\d+)?)""", RegexOption.IGNORE_CASE)
+    private val nameEpNumRegex = Regex("""(?i)(?:episode|ep)[\s.:#_-]*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)""")
+
+    private val dateFormats = listOf(
+        "MMMM d, yyyy", "MMM d, yyyy", "d MMMM yyyy", "d MMM yyyy", "yyyy-MM-dd"
+    )
+
+    private fun parseEpisodeNumber(href: String, name: String): Double? {
+        hrefEpNumRegex.find(href)?.groupValues?.getOrNull(1)?.toDoubleOrNull()?.let { return it }
+        nameEpNumRegex.find(name)?.groupValues?.let { g ->
+            return (g[1].ifBlank { g[2] }).toDoubleOrNull()
+        }
+        return null
+    }
+
+    private fun parseReleaseDate(text: String?): Long? {
+        if (text.isNullOrBlank()) return null
+        val cleaned = text.trim().replace(Regex("\\s+"), " ")
+        for (pattern in dateFormats) {
+            try {
+                val sdf = SimpleDateFormat(pattern, Locale.ENGLISH).apply { isLenient = true }
+                return sdf.parse(cleaned)?.time
+            } catch (_: Exception) {}
+        }
+        return null
+    }
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val document = try {
-            withTimeoutOrNull(PAGE_FETCH_TIMEOUT_MS) {
-                app.get(data, headers = defaultHeaders).document
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            null
-        } ?: return false
+        val document = fetchWithRetry(data) ?: return false
 
         val extractedIframeUrls = ConcurrentHashMap.newKeySet<String>()
         val yieldedStreamUrls = ConcurrentHashMap.newKeySet<String>()
@@ -220,7 +289,6 @@ class Anime4iProvider : MainAPI() {
             if (!extractedIframeUrls.add(dedupUrl)) return
 
             try {
-                // Route OkRu to custom class, everything else (like Dailymotion) to native loadExtractor
                 if ("ok.ru" in finalUrl || "odnoklassniki.ru" in finalUrl) {
                     OkRuCustom().getUrl(finalUrl, mainUrl, trackingSubtitleCallback, trackingCallback)
                 } else {
@@ -249,12 +317,10 @@ class Anime4iProvider : MainAPI() {
             }
 
         coroutineScope {
-            // Raw HTML scan
             rawMatches.map { cleanUrl ->
                 async { invokeExtractor(cleanUrl, "Raw Source") }
             }.awaitAll()
 
-            // Dropdown server options
             serverElements.map { server ->
                 async {
                     val rawData = server.attr("value")
@@ -284,7 +350,6 @@ class Anime4iProvider : MainAPI() {
                 }
             }.awaitAll()
 
-            // Direct DOM iframes
             directIframeSrcs.map { src ->
                 async { invokeExtractor(src, "Direct Server") }
             }.awaitAll()
@@ -329,7 +394,6 @@ class OkRuCustom : ExtractorApi() {
             val apiUrl = "https://ok.ru/dk?cmd=videoPlayerMetadata&mid=$id"
             val json = app.post(apiUrl).parsedSafe<OkRuResponse>() ?: return
 
-            // MP4 first
             json.videos?.forEach { video ->
                 val qName = video.name?.lowercase().orEmpty()
                 val vidUrl = video.url.orEmpty()
@@ -351,7 +415,6 @@ class OkRuCustom : ExtractorApi() {
                 )
             }
 
-            // HLS fallback -> DASH fallback
             val hlsUrl = json.hlsManifestUrl.orEmpty()
             if (hlsUrl.isNotBlank() && !hlsUrl.contains("usr_login")) {
                 M3u8Helper.generateM3u8(
