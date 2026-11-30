@@ -40,12 +40,13 @@ class Anime4iProvider : MainAPI() {
     )
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        // Restored: Proper WP pagination structure to prevent dropping "order=popular" on page 2
         val url = if (page == 1) {
             "$mainUrl/${request.data}"
         } else {
             if (request.data.contains("?")) {
                 val parts = request.data.split("?", limit = 2)
-                "$mainUrl/${parts[0]}?page=$page&${parts[1]}"
+                "$mainUrl/${parts[0]}page/$page/?${parts[1]}"
             } else {
                 val path = if (request.data.isNotBlank()) "${request.data.trimEnd('/')}/" else ""
                 "$mainUrl/${path}page/$page/"
@@ -60,7 +61,7 @@ class Anime4iProvider : MainAPI() {
             throw e
         } catch (e: Exception) {
             null
-        } ?: return newHomePageResponse(request.name, emptyList())
+        } ?: return newHomePageResponse(request.name, emptyList(), hasNext = false)
 
         val items = document.select(cardSelector)
             .mapNotNull { it.toSearchResult() }
@@ -72,7 +73,10 @@ class Anime4iProvider : MainAPI() {
                 }
             }
 
-        return newHomePageResponse(request.name, items)
+        // Restored: Strict check for the native "Next" button to prevent infinite pagination looping
+        val hasNext = document.selectFirst(".hpage a.r") != null
+
+        return newHomePageResponse(request.name, items, hasNext)
     }
 
     private fun Element.toSearchResult(): AnimeSearchResponse? {
