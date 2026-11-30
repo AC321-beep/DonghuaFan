@@ -11,7 +11,6 @@ import org.json.JSONObject
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
-import java.util.concurrent.TimeUnit
 
 class DongsubProvider : MainAPI() {
     override var mainUrl = "https://www.dongsub.net"
@@ -449,7 +448,7 @@ class DongsubProvider : MainAPI() {
 
             if (url.contains("dailymotion.com", true) || url.contains("dai.ly", true)) {
                 try {
-                    extractDailymotion(url, data, subtitleCallback) {
+                    DailymotionCustomDong().getUrl(url, mainUrl, subtitleCallback) {
                         callback(it)
                         handled = true
                     }
@@ -475,7 +474,7 @@ class DongsubProvider : MainAPI() {
         doc.select("select#selectServ option[value], .mobius option[value], .mirror option[data-em]").forEach { opt ->
             val raw = opt.attr("value").ifBlank { opt.attr("data-em") }.trim()
             if (raw.isNotBlank()) {
-                val dmId = Regex("""[?&]video=(x[A-Za-z0-9]+)""", RegexOption.IGNORE_CASE).find(raw)?.groupValues?.getOrNull(1)
+                val dmId = dmVideoIdRegex.find(raw)?.groupValues?.getOrNull(1)
                 if (dmId != null) {
                     resolve("https://www.dailymotion.com/video/$dmId")
                 } else if (raw.matches(Regex("""(?i)^x[a-z0-9]{6,12}$"""))) {
@@ -507,118 +506,102 @@ class DongsubProvider : MainAPI() {
 
         return handled
     }
+}
 
-    private suspend fun extractDailymotion(
+// ---------------------------------------------------------
+// CUSTOM EXTRACTORS
+// ---------------------------------------------------------
+
+class DailymotionCustomDong : ExtractorApi() {
+    override val name = "Dailymotion"
+    override val mainUrl = "https://www.dailymotion.com"
+    override val requiresReferer = false
+
+    override suspend fun getUrl(
         url: String,
-        episodeReferer: String,
+        referer: String?,
         subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit,
+        callback: (ExtractorLink) -> Unit
     ) {
-        val videoId = dmVideoIdRegex.find(url)?.groupValues?.getOrNull(1)
-            ?: dmEmbedPathRegex.find(url)?.groupValues?.getOrNull(1)
-            ?: daiLyPathRegex.find(url)?.groupValues?.getOrNull(1)
-
-        if (videoId.isNullOrBlank()) {
-            loadExtractor(url, episodeReferer, subtitleCallback, callback)
-            return
-        }
-
-        val playerReferer   = "https://geo.dailymotion.com/player/$DEFAULT_DM_PLAYER_ID.html?video=$videoId"
-        val encodedEmbedder = URLEncoder.encode(episodeReferer, "UTF-8")
-        val metadataUrl = "https://www.dailymotion.com/player/metadata/video/$videoId" +
-            "?embedder=$encodedEmbedder&app=com.dailymotion.neon&locale=en_US&is_native_app=0"
-
-        val headers = mapOf(
-            "Referer" to playerReferer,
-            "Origin"  to "https://geo.dailymotion.com",
-        )
-        val cookies = mapOf(
-            "ff"            to "off",
-            "family_filter" to "off",
-        )
-
-        val responseText = try {
-            app.get(metadataUrl, headers = headers, cookies = cookies).text
-        } catch (e: Exception) {
-            loadExtractor(url, episodeReferer, subtitleCallback, callback)
-            return
-        }
-
-        val json = try { JSONObject(responseText) } catch (_: Exception) { return }
-
-        if (json.optJSONObject("error") != null) {
-            loadExtractor(url, episodeReferer, subtitleCallback, callback)
-            return
-        }
-
-        // Subtitles
-        json.optJSONObject("subtitles")?.optJSONObject("data")?.let { subsData ->
-            val subKeys = subsData.keys()
-            while (subKeys.hasNext()) {
-                val key    = subKeys.next()
-                val subObj = subsData.optJSONObject(key) ?: continue
-                val label  = subObj.optString("label").ifBlank { key }
-                val urls   = subObj.optJSONArray("urls") ?: continue
-                for (i in 0 until urls.length()) {
-                    val subUrl = urls.optString(i)
+        var videoId = Regex("""[?&]video=([a-zA-Z0-9_-]+)""").find(url)?.groupValues?.get(1)
+        if (videoId == null) videoId = Regex("""/video/([a-zA-Z0-9_-]+)""").find(url)?.groupValues?.get(1)
+        if (videoId == null) videoId = Regex("""dai\.ly/([a-zA-Z0-9_-]+)""").find(url)?.groupValues?.get(1)
+        if (videoId == null) videoId = Regex("""(?:embed/)?(?:video|html|player)/(x[a-zA-Z0-9]+)""").find(url)?.groupValues?.get(1)
+        if (videoId.isNullOrBlank()) return
+        
+        try {
+            val metadataUrl = "https://www.dailymotion.com/player/metadata/video/$videoId"
+            val response = app.get(metadataUrl).parsedSafe<DailymotionResponseDong>()
+            
+            // Subtitle Extraction
+            response?.subtitles?.data?.forEach { (key, subData) ->
+                val label = subData.label?.takeIf { it.isNotBlank() } ?: key
+                subData.urls?.forEach { subUrl ->
                     if (subUrl.isNotBlank()) {
                         subtitleCallback(SubtitleFile(label, subUrl))
                     }
                 }
             }
-        }
 
-        val qualities = json.optJSONObject("qualities") ?: return
-        val masterUrl = qualities.optJSONArray("auto")
-            ?.optJSONObject(0)?.optString("url")
-            ?.takeIf { it.isNotBlank() && it.contains(".m3u8", true) }
-            ?: return
-
-        val masterText = runCatching {
-            app.get(masterUrl, cacheTime = 30, cacheUnit = TimeUnit.MINUTES).text
-        }.getOrNull()
-        
-        val hasSeparateAudio = masterText.isNullOrEmpty() ||
-            masterText.contains("EXT-X-MEDIA:TYPE=AUDIO", ignoreCase = true)
-
-        if (hasSeparateAudio) {
-            callback(
-                newExtractorLink(
-                    source = "Dailymotion",
-                    name = "Dailymotion",
-                    url = masterUrl,
-                    type = ExtractorLinkType.M3U8
-                ) {
-                    this.referer = "https://geo.dailymotion.com/"
-                    this.quality = Qualities.Unknown.value
+            val autoUrl = response?.qualities?.auto?.firstOrNull()?.url
+            
+            if (!autoUrl.isNullOrBlank()) {
+                callback(
+                    newExtractorLink(
+                        name = name,
+                        source = "$name Auto",
+                        url = autoUrl,
+                        type = ExtractorLinkType.M3U8
+                    ) {
+                        this.referer = mainUrl
+                    }
+                )
+            } else {
+                val html = app.get("https://www.dailymotion.com/embed/video/$videoId").text
+                val m3u8Regex = Regex(""""url":"([^"]+\.m3u8[^"]*)"""").find(html)?.groupValues?.get(1)
+                
+                if (m3u8Regex != null) {
+                    val cleanM3u8 = m3u8Regex.replace("\\/", "/")
+                    callback(
+                        newExtractorLink(
+                            name = name,
+                            source = "$name Auto",
+                            url = cleanM3u8,
+                            type = ExtractorLinkType.M3U8
+                        ) {
+                            this.referer = mainUrl
+                        }
+                    )
                 }
-            )
-            return
-        }
-
-        val generated = runCatching {
-            M3u8Helper.generateM3u8(
-                "Dailymotion",
-                masterUrl,
-                "https://geo.dailymotion.com/",
-                headers = mapOf("Origin" to "https://geo.dailymotion.com"),
-            )
-        }.getOrNull().orEmpty()
-
-        if (generated.isNotEmpty()) {
-            generated.forEach { callback(it) }
-        } else {
-            callback(
-                newExtractorLink(
-                    source = "Dailymotion",
-                    name = "Dailymotion",
-                    url = masterUrl,
-                    type = ExtractorLinkType.M3U8
-                ) {
-                    this.referer = "https://geo.dailymotion.com/"
-                    this.quality = Qualities.Unknown.value
-                }
-            )
-        }
+            }
+        } catch (e: Exception) {}
     }
+
+    @com.fasterxml.jackson.annotation.JsonIgnoreProperties(ignoreUnknown = true)
+    private data class DailymotionResponseDong(
+        val qualities: DailymotionQualitiesDong? = null,
+        val subtitles: DailymotionSubtitlesDong? = null
+    )
+
+    @com.fasterxml.jackson.annotation.JsonIgnoreProperties(ignoreUnknown = true)
+    private data class DailymotionSubtitlesDong(
+        val data: Map<String, DailymotionSubtitleData>? = null
+    )
+
+    @com.fasterxml.jackson.annotation.JsonIgnoreProperties(ignoreUnknown = true)
+    private data class DailymotionSubtitleData(
+        val label: String? = null,
+        val urls: List<String>? = null
+    )
+
+    @com.fasterxml.jackson.annotation.JsonIgnoreProperties(ignoreUnknown = true)
+    private data class DailymotionQualitiesDong(
+        val auto: List<DailymotionStreamDong>? = null
+    )
+
+    @com.fasterxml.jackson.annotation.JsonIgnoreProperties(ignoreUnknown = true)
+    private data class DailymotionStreamDong(
+        val type: String? = null, 
+        val url: String? = null
+    )
 }
