@@ -32,7 +32,7 @@ class Anime4iProvider : MainAPI() {
         "Origin" to mainUrl
     )
 
-    // FIXED: Only match article.bs (not div.bsx which is a child element)
+    // Cleaned up selector: only match article.bs (not div.bsx which is a child)
     private val cardSelector = "article.bs"
 
     override val mainPage = mainPageOf(
@@ -41,7 +41,7 @@ class Anime4iProvider : MainAPI() {
     )
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        // Fix WordPress pagination formatting to prevent 404s, redirect loops, and CF blocks
+        // Fix WordPress pagination formatting
         val url = if (page == 1) {
             "$mainUrl/${request.data}"
         } else {
@@ -64,19 +64,20 @@ class Anime4iProvider : MainAPI() {
             null
         } ?: return newHomePageResponse(request.name, emptyList())
 
-        // FIXED: Isolate sections to prevent mixing and duplicates
+        // FIXED: Handle Root Page vs Paginated Pages correctly to avoid duplicates
         val elements = if (request.data.isEmpty() && page == 1) {
-            // Homepage: Only get "Latest Release" section to avoid duplicates from Popular/Recommendation
+            // Root page: Isolate "Latest Release" section to avoid mixing with Popular/Recommendation
             document.select(".listupd.normal article.bs").ifEmpty {
                 document.select(cardSelector)
             }
         } else {
+            // Paginated pages: Standard grid structure
             document.select(cardSelector)
         }
 
         val items = elements
             .mapNotNull { it.toSearchResult() }
-            .distinctBy { it.url } // Remove any remaining duplicates
+            .distinctBy { it.url }
 
         return newHomePageResponse(request.name, items)
     }
@@ -130,19 +131,24 @@ class Anime4iProvider : MainAPI() {
     override suspend fun load(url: String): LoadResponse {
         var document = app.get(url, headers = defaultHeaders).document
 
-        // If user clicks a direct episode link, resolve the parent anime series page
+        // FIXED: Extract series URL directly from the episode URL to avoid sidebar DOM parsing bugs
+        // Example: ".../supreme-god-emperor-episode-662-english-subtitles" -> ".../anime/supreme-god-emperor"
         if (url.contains("-episode-")) {
-            // FIXED: Removed "a.series" selector. It was matching sidebar links (like "Martial Universe Season 7")
-            // Now it ONLY looks in the main content areas (breadcrumb, info box, episode list)
-            val seriesHref = document.selectFirst(".ts-breadcrumb a[href*='/anime/']")?.attr("href")
-                ?: document.selectFirst(".infox a[href*='/anime/']")?.attr("href")
-                ?: document.selectFirst(".allep a[href*='/anime/']")?.attr("href")
-                ?: document.selectFirst(".naveps .nve a[href*='/anime/']")?.attr("href")
-
-            if (!seriesHref.isNullOrBlank() && seriesHref != url) {
+            val slug = url.substringAfter("$mainUrl/").substringBefore("-episode-").trimEnd('/')
+            val seriesUrl = "$mainUrl/anime/$slug"
+            
+            if (seriesUrl != url) {
                 try {
-                    document = app.get(seriesHref, headers = defaultHeaders).document
-                } catch (_: Exception) {}
+                    document = app.get(seriesUrl, headers = defaultHeaders).document
+                } catch (e: Exception) {
+                    // Fallback to DOM parsing if URL construction fails (e.g. movies)
+                    val seriesHref = document.selectFirst(".ts-breadcrumb a[href*='/anime/']")?.attr("href")
+                        ?: document.selectFirst(".infox a[href*='/anime/']")?.attr("href")
+                    
+                    if (!seriesHref.isNullOrBlank() && seriesHref != url) {
+                        document = app.get(seriesHref, headers = defaultHeaders).document
+                    }
+                }
             }
         }
 
@@ -153,7 +159,6 @@ class Anime4iProvider : MainAPI() {
         )
         val description = document.selectFirst(".entry-content, .infox .desc, .mindes")?.text()?.trim()
 
-        // Updated selector to include the new `.episode-numbers a` layout
         var epElements = document.select(".episodelist li, .eplister li, .episode-numbers a.episode-number")
         if (epElements.isEmpty()) {
             val epPage = document.selectFirst(".episodelist li > a, .eplister li > a")?.attr("href") ?: ""
@@ -181,15 +186,17 @@ class Anime4iProvider : MainAPI() {
             
             val dateText = if (!isNewLayout) info.selectFirst(".epl-date, .date, .time")?.text()?.trim() else null
 
-            // Prioritize data-num attribute if it exists, otherwise regex the title
             val epNum = if (isNewLayout && info.hasAttr("data-num")) {
                 info.attr("data-num").toFloatOrNull()?.toInt()
             } else {
                 Regex("""\d+(?:\.\d+)?""").findAll(episodeText).lastOrNull()?.value?.toFloatOrNull()?.toInt()
             }
 
+            // FIXED: Clean episode naming format (e.g., "1. Episode 1" instead of "1.1")
+            val cleanName = if (epNum != null) "$epNum. Episode $epNum" else episodeText.trim()
+
             newEpisode(href) {
-                this.name = episodeText.trim()
+                this.name = cleanName
                 this.episode = epNum
                 this.posterUrl = poster
                 if (!dateText.isNullOrBlank()) {
@@ -259,11 +266,11 @@ class Anime4iProvider : MainAPI() {
                 finalUrl = "https://$finalUrl"
             }
 
-            // Normalize new geo.dailymotion.com URLs so the native extractor recognizes them
-            if (finalUrl.contains("geo.dailymotion.com")) {
-                val videoId = Regex("""[?&]video=([a-zA-Z0-9_-]+)""").find(finalUrl)?.groupValues?.get(1)
+            // FIXED: Robust Dailymotion normalization for old and new URLs
+            if (finalUrl.contains("dailymotion.com") || finalUrl.contains("dai.ly")) {
+                val videoId = Regex("""/(?:video/|embed/video/)?([a-zA-Z0-9]+)""").find(finalUrl)?.groupValues?.get(1)
                 if (videoId != null) {
-                    finalUrl = "https://www.dailymotion.com/video/$videoId"
+                    finalUrl = "https://www.dailymotion.com/embed/video/$videoId"
                 }
             }
 
@@ -288,7 +295,7 @@ class Anime4iProvider : MainAPI() {
         }
 
         val rawHtml = document.html()
-        // Added geo. matching to regex
+        // Updated regex to catch all Dailymotion variants
         val globalUrlRegex = Regex("""https?://(?:www\.|geo\.)?(?:ok\.ru|odnoklassniki\.ru|dailymotion\.com|dai\.ly)[^"'\s<>]+""")
         val rawMatches = globalUrlRegex.findAll(rawHtml)
             .map { it.value.replace("\\/", "/") }
@@ -305,7 +312,6 @@ class Anime4iProvider : MainAPI() {
                 if (src.isNotBlank() && !src.contains("youtube", true) && !src.contains("disqus", true)) src else null
             }
             
-        // Extra fallback: Extract from base64 data-default-embed parameter present on the new player shell
         val defaultEmbedBase64 = document.selectFirst(".agn-player-shell")?.attr("data-default-embed")
 
         coroutineScope {
@@ -394,7 +400,6 @@ class OkRuCustom : ExtractorApi() {
             val apiUrl = "https://ok.ru/dk?cmd=videoPlayerMetadata&mid=$id"
             val json = app.post(apiUrl).parsedSafe<OkRuResponse>() ?: return
 
-            // MP4 first
             json.videos?.forEach { video ->
                 val qName = video.name?.lowercase().orEmpty()
                 val vidUrl = video.url.orEmpty()
@@ -416,7 +421,6 @@ class OkRuCustom : ExtractorApi() {
                 )
             }
 
-            // HLS fallback -> DASH fallback
             val hlsUrl = json.hlsManifestUrl.orEmpty()
             if (hlsUrl.isNotBlank() && !hlsUrl.contains("usr_login")) {
                 M3u8Helper.generateM3u8(
