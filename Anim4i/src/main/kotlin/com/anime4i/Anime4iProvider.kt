@@ -25,7 +25,7 @@ class Anime4iProvider : MainAPI() {
 
     private companion object {
         const val PAGE_FETCH_TIMEOUT_MS = 15_000L
-        const val TAG = "Anime4iDebug" // DEBUG TAG
+        const val TAG = "Anime4iDebug"
     }
 
     private val defaultHeaders = mapOf(
@@ -74,13 +74,6 @@ class Anime4iProvider : MainAPI() {
             Log.e(TAG, "Document is NULL. Returning empty list.")
             return newHomePageResponse(request.name, emptyList())
         }
-        Log.e(TAG, "Document fetched successfully. HTML length: ${document.html().length}")
-
-        // DEBUG: Check raw HTML for the expected containers
-        val hasNormalListupd = document.select(".listupd.normal").isNotEmpty()
-        val hasPopularListupd = document.select(".listupd.popularslider").isNotEmpty()
-        Log.e(TAG, "HTML contains '.listupd.normal': $hasNormalListupd")
-        Log.e(TAG, "HTML contains '.listupd.popularslider': $hasPopularListupd")
 
         val elements = if (request.data.isEmpty() && page == 1) {
             Log.e(TAG, "Using ROOT PAGE selector: '.listupd.normal article.bs'")
@@ -98,13 +91,6 @@ class Anime4iProvider : MainAPI() {
         }
 
         Log.e(TAG, "Total elements selected for parsing: ${elements.size}")
-        
-        // DEBUG: Print first 3 elements raw HTML
-        elements.take(3).forEachIndexed { index, el ->
-            Log.e(TAG, "--- Element $index Raw HTML ---")
-            Log.e(TAG, el.outerHtml().take(500))
-            Log.e(TAG, "-----------------------------")
-        }
 
         val items = elements
             .mapNotNull { it.toSearchResult() }
@@ -117,31 +103,12 @@ class Anime4iProvider : MainAPI() {
     }
 
     private fun Element.toSearchResult(): AnimeSearchResponse? {
-        Log.e(TAG, "toSearchResult called on tag: '${this.tagName()}', classes: '${this.className()}'")
-        
-        val a = this.selectFirst("a")
-        if (a == null) {
-            Log.e(TAG, "  -> RETURNING NULL: No 'a' tag found inside element.")
-            return null
-        }
-        
-        val rawTitle = a.attr("title")
-        Log.e(TAG, "  -> Raw 'a' title attr: '$rawTitle'")
-        
-        val title = rawTitle.ifEmpty { 
+        val a = this.selectFirst("a") ?: return null
+        val title = a.attr("title").ifEmpty { 
             this.selectFirst(".tt h2, .tt")?.text()?.trim() ?: "" 
-        }.ifBlank { 
-            Log.e(TAG, "  -> RETURNING NULL: Title is blank.")
-            return null 
-        }
+        }.ifBlank { return null }
 
-        val href = fixUrlNull(a.attr("href"))
-        if (href == null) {
-            Log.e(TAG, "  -> RETURNING NULL: href is null.")
-            return null
-        }
-        Log.e(TAG, "  -> Parsed href: '$href'")
-
+        val href = fixUrlNull(a.attr("href")) ?: return null
         val posterUrl = fixUrlNull(
             this.selectFirst("img")?.let { img ->
                 img.attr("data-src").ifEmpty { 
@@ -151,11 +118,9 @@ class Anime4iProvider : MainAPI() {
                 }
             }
         )
-        Log.e(TAG, "  -> Parsed poster: '$posterUrl'")
 
         val epString = this.selectFirst(".epx")?.text()?.replace(Regex("[^0-9]"), "")
         val epNum = epString?.toIntOrNull()
-        Log.e(TAG, "  -> Parsed epNum: $epNum")
 
         return newAnimeSearchResponse(title, href, TvType.Anime) {
             this.posterUrl = posterUrl
@@ -164,7 +129,6 @@ class Anime4iProvider : MainAPI() {
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
-        Log.e(TAG, "search START | query: '$query'")
         val encoded = URLEncoder.encode(query, "UTF-8")
         val results = coroutineScope {
             (1..2).map { page ->
@@ -182,9 +146,7 @@ class Anime4iProvider : MainAPI() {
                 }
             }.awaitAll().flatten()
         }
-        val final = results.distinctBy { it.url }
-        Log.e(TAG, "search END | found ${final.size} results")
-        return final
+        return results.distinctBy { it.url }
     }
 
     override suspend fun load(url: String): LoadResponse {
@@ -338,10 +300,25 @@ class Anime4iProvider : MainAPI() {
                 finalUrl = "https://$finalUrl"
             }
 
+            // FIXED: Robust Dailymotion ID extraction (prevents grabbing "geo" from subdomain)
             if (finalUrl.contains("dailymotion.com") || finalUrl.contains("dai.ly")) {
-                val videoId = Regex("""/(?:video/|embed/video/)?([a-zA-Z0-9]+)""").find(finalUrl)?.groupValues?.get(1)
-                if (videoId != null) {
+                // 1. Try ?video=ID (used by geo.dailymotion.com/player.html?video=x...)
+                var videoId = Regex("""[?&]video=([a-zA-Z0-9_-]+)""").find(finalUrl)?.groupValues?.get(1)
+                // 2. Try /video/ID path
+                if (videoId == null) {
+                    videoId = Regex("""/video/([a-zA-Z0-9_-]+)""").find(finalUrl)?.groupValues?.get(1)
+                }
+                // 3. Try dai.ly/ID
+                if (videoId == null) {
+                    videoId = Regex("""dai\.ly/([a-zA-Z0-9_-]+)""").find(finalUrl)?.groupValues?.get(1)
+                }
+
+                // Ensure we didn't accidentally grab "geo" or "player" from the URL
+                if (videoId != null && videoId != "geo" && videoId != "player") {
                     finalUrl = "https://www.dailymotion.com/embed/video/$videoId"
+                } else {
+                    Log.e(TAG, "loadLinks | Invalid Dailymotion ID extracted ('$videoId') from: $finalUrl. Skipping.")
+                    return
                 }
             }
 
@@ -475,7 +452,7 @@ class OkRuCustom : ExtractorApi() {
     }
 
     override suspend fun getUrl(url: String, referer: String?, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit) {
-        Log.e("Anime4iDebug", "OkRuCustom getUrl called with: $url")
+        Log.e(TAG, "OkRuCustom getUrl called with: $url")
         try {
             val id = RE_VIDEO_ID.find(url)?.groupValues?.get(1)
                 ?: RE_MID_PARAM.find(url)?.groupValues?.get(1)
@@ -527,7 +504,7 @@ class OkRuCustom : ExtractorApi() {
                 }
             }
         } catch (e: Exception) {
-            Log.e("Anime4iDebug", "OkRuCustom failed", e)
+            Log.e(TAG, "OkRuCustom failed", e)
         }
     }
 
