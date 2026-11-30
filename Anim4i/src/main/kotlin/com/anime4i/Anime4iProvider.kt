@@ -64,16 +64,24 @@ class Anime4iProvider : MainAPI() {
 
         val items = document.select(cardSelector)
             .mapNotNull { it.toSearchResult() }
-            .distinctBy { it.url }
+            .distinctBy { 
+                if (it.url.contains("-episode-")) {
+                    it.url.substringBefore("-episode-")
+                } else {
+                    it.url
+                }
+            }
 
         return newHomePageResponse(request.name, items)
     }
 
     private fun Element.toSearchResult(): AnimeSearchResponse? {
         val a = this.selectFirst("a") ?: return null
-        val title = a.attr("title").ifEmpty { 
+        val rawTitle = a.attr("title").ifEmpty { 
             this.selectFirst(".tt h2, .tt")?.text()?.trim() ?: "" 
         }.ifBlank { return null }
+
+        val title = rawTitle.replace(Regex("(?i)\\s+Episode\\s+\\d.*"), "").trim()
 
         val href = fixUrlNull(a.attr("href")) ?: return null
         val posterUrl = fixUrlNull(
@@ -112,7 +120,14 @@ class Anime4iProvider : MainAPI() {
                 }
             }.awaitAll().flatten()
         }
-        return results.distinctBy { it.url }
+        
+        return results.distinctBy { 
+            if (it.url.contains("-episode-")) {
+                it.url.substringBefore("-episode-")
+            } else {
+                it.url
+            }
+        }
     }
 
     override suspend fun load(url: String): LoadResponse {
@@ -365,13 +380,11 @@ class DailymotionCustom : ExtractorApi() {
         if (videoId.isBlank()) return
         
         try {
-            // Method 1: Dailymotion's private metadata API
             val metadataUrl = "https://www.dailymotion.com/player/metadata/video/$videoId"
             val response = app.get(metadataUrl).parsedSafe<DailymotionResponse>()
             val autoUrl = response?.qualities?.auto?.firstOrNull()?.url
             
             if (!autoUrl.isNullOrBlank()) {
-                // Yield the master playlist directly so ExoPlayer can handle the split audio/video natively
                 callback(
                     newExtractorLink(
                         name = name,
@@ -383,13 +396,11 @@ class DailymotionCustom : ExtractorApi() {
                     }
                 )
             } else {
-                // Method 2: HTML Fallback if API is blocked, age-restricted, or returns empty
                 val html = app.get("https://www.dailymotion.com/embed/video/$videoId").text
                 val m3u8Regex = Regex(""""url":"([^"]+\.m3u8[^"]*)"""").find(html)?.groupValues?.get(1)
                 
                 if (m3u8Regex != null) {
                     val cleanM3u8 = m3u8Regex.replace("\\/", "/")
-                    // Yield the master playlist directly
                     callback(
                         newExtractorLink(
                             name = name,
