@@ -73,39 +73,42 @@ object ReelFrenConfig {
     const val DEFAULT_API_BASE = "https://api.reelfren.net"
 
     val DEFAULT_ENABLED_SLUGS = setOf(
-        "dramabox", "reelshort", "wetv", "happyshort", "shorten",
+        "dramabox", "reelshort", "cubetv", "happyshort", "shorten",
         "dramawave", "shortmax", "netshort", "pinedrama", "vigloo"
     )
 
     val PROVIDERS_MAP: LinkedHashMap<String, String> = linkedMapOf(
-        "Anamana"         to "anamana", "AniBoy"          to "aniboy",
-        "Melolo"          to "melolo", "Sereal+"         to "sereal",
-        "PineDrama"       to "pinedrama", "Shorten"         to "shorten",
-        "HappyShort"      to "happyshort", "Vigloo"          to "vigloo",
-        "Vigloo 2"        to "vigloo2", "RapidTV"         to "rapidtv",
-        "RapidTV 2"       to "rapidtv2", "RaptDrama"       to "raptdrama",
-        "CubeTV"          to "cubetv", "JoyReels"        to "joyreels",
-        "AnyReel"         to "anyreel", "Shortical"       to "shortical",
-        "StoReel"         to "storeel", "LoveShots"       to "loveshots",
-        "MomeShort"       to "momeshort", "MoreShort"       to "moreshort",
-        "ToonShort"       to "toonshort", "SixthShort"      to "sixthshort",
-        "SoReel"          to "soreel", "StoryGo"         to "storygo",
-        "MiniShort"       to "minishort", "WinkNovel"       to "winknovel",
-        "My Muse"         to "mymuse", "SarosTV"         to "sarostv",
-        "ReelAI"          to "reelai", "Reelife"         to "reelife",
-        "ReelShort"       to "reelshort", "ReelShort 2"     to "reelshort2",
-        "DramaBox"        to "dramabox", "DramaWave"       to "dramawave",
-        "DramaNova"       to "dramanova", "KalosTV"         to "kalostv",
-        "VibeShort"       to "vibeshort", "FreeReels"       to "freereels",
-        "WeTV"            to "wetv", "StoryReel"       to "storyreel",
-        "MovieBox Shorts" to "movieboxshorts", "BonusTV"         to "bonustv",
-        "MoboReels"       to "moboreels", "NetShort"        to "netshort",
-        "MyDrama"         to "mydrama", "FlareFlow"       to "flareflow",
-        "PlayLet"         to "playlet", "ShortMax"        to "shortmax",
-        "FlexTV"          to "flextv", "FlexTV 2"        to "flextv2",
-        "CandyJar"        to "candyjar", "BlinkDrama"      to "blinkdrama",
-        "iQIYI"           to "iqiyi", "MovieBox"        to "moviebox",
-        "FilmBox"         to "filmbox"
+        "Anamana"         to "anamana",         "AniBoy"          to "aniboy",
+        "AnyReel"         to "anyreel",         "BlinkDrama"      to "blinkdrama",
+        "BonusTV"         to "bonustv",         "CandyJar"        to "candyjar",
+        "CubeTV"          to "cubetv",          "DramaBox"        to "dramabox",
+        "DramaNova"       to "dramanova",       "DramaWave"       to "dramawave",
+        "FilmBox"         to "filmbox",         "FlareFlow"       to "flareflow",
+        "FlexTV"          to "flextv",          "FlexTV 2"        to "flextv2",
+        "FlickReels"      to "flickreels",      "FreeReels"       to "freereels",
+        "GoodShort"       to "goodshort",       "HappyShort"      to "happyshort",
+        "iDrama"          to "idrama",          "iQIYI"           to "iqiyi",
+        "JoyReels"        to "joyreels",        "KalosTV"         to "kalostv",
+        "LoveShots"       to "loveshots",       "Melolo"          to "melolo",
+        "MiniShort"       to "minishort",       "MoboReels"       to "moboreels",
+        "MomeShort"       to "momeshort",       "MoreShort"       to "moreshort",
+        "MovieBox"        to "moviebox",        "MovieBox Shorts" to "movieboxshorts",
+        "My Muse"         to "mymuse",          "MyDrama"         to "mydrama",
+        "NetShort"        to "netshort",        "PineDrama"       to "pinedrama",
+        "PlayLet"         to "playlet",         "RapidTV"         to "rapidtv",
+        "RapidTV 2"       to "rapidtv2",        "RaptDrama"       to "raptdrama",
+        "ReelAI"          to "reelai",          "Reelife"         to "reelife",
+        "ReelShort"       to "reelshort",       "ReelShort 2"     to "reelshort2",
+        "ReelyGO"         to "reelygo",         "SarosTV"         to "sarostv",
+        "Sereal+"         to "sereal",          "Shorten"         to "shorten",
+        "Shortical"       to "shortical",       "ShortMax"        to "shortmax",
+        "SixthShort"      to "sixthshort",      "SoReel"          to "soreel",
+        "StarDustTV"      to "stardusttv",      "StoReel"         to "storeel",
+        "StoryGo"         to "storygo",         "StoryReel"       to "storyreel",
+        "TallFlix"        to "tallflix",        "ToonShort"       to "toonshort",
+        "VibeShort"       to "vibeshort",       "Vigloo"          to "vigloo",
+        "Vigloo 2"        to "vigloo2",         "WeTV"            to "wetv",
+        "WinkNovel"       to "winknovel"
     )
 }
 
@@ -291,6 +294,7 @@ object ReelFrenClient {
         runCatching { URI(ReelFrenConfig.DEFAULT_API_BASE).host }.getOrNull()?.lowercase(Locale.ROOT) ?: ""
     }
     private val apiMutex = Mutex()
+    private val seenHomeIdsBySlug = ConcurrentHashMap<String, MutableSet<String>>()
 
     @Volatile private var currentApiVersion = "v21"
     @Volatile private var omitCvParam = false
@@ -320,10 +324,6 @@ object ReelFrenClient {
         if (!omitCvParam) p += "cv=$currentApiVersion"
         if (category.isNotEmpty()) p += "category=${query(category)}"
         
-        // FIX: Provide BOTH page and offset parameters safely.
-        // Providers like Dramabox ignore offset and strictly demand `page=X`.
-        // Providers like Melolo strictly paginate via `offset=X` and might ignore `page`.
-        // The API backend will safely read whichever parameter that specific provider needs.
         if (page > 1) {
             p += "page=$page" 
         }
@@ -410,7 +410,7 @@ object ReelFrenClient {
         map["Connection"] = "keep-alive"
 
         if (targetHost.contains("aliyuncs.com") || targetHost.contains("tiktokcdn.com") || targetHost.contains("amazonaws.com") || targetHost.contains("melolo")) {
-            return map // Explicitly return WITHOUT adding Origin or Referer for strict CDNs
+            return map
         }
 
         map["Origin"] = ReelFrenConfig.REEL_SITE
@@ -515,19 +515,33 @@ object ReelFrenClient {
     }
 
     suspend fun home(slug: String, page: Int = 1, category: String = ""): List<HomeItem> {
+        val cacheKey = if (category.isNotEmpty()) "${slug}_${category}" else slug
+        if (page <= 1) {
+            seenHomeIdsBySlug.remove(cacheKey)
+        }
+        val seenSet = seenHomeIdsBySlug.computeIfAbsent(cacheKey) { ConcurrentHashMap.newKeySet() }
+
         val apiEndpoint = homeUrl(slug, category, page)
         ReelFrenLog.d("Client.home", "Step 1: API - slug=$slug page=$page url=$apiEndpoint")
         
         val rawResponse = get(apiEndpoint, isApiCall = true)
         val apiItems = rawResponse?.let(ReelFrenParse::homeItems).orEmpty()
         
-        if (apiItems.isNotEmpty()) {
-            ReelFrenLog.d("Client.home", "Step 1: API SUCCESS - slug=$slug page=$page items=${apiItems.size}")
-            return apiItems
+        // FIX: The core interceptor. If Dramabox (or any provider) returns the exact same items on Page 2,
+        // it means their API is exhausted or they ignore offsets. We must filter duplicates here 
+        // to immediately force the HTML fallback route!
+        val freshApiItems = apiItems.filter { !seenSet.contains(it.id) }
+        
+        if (freshApiItems.isNotEmpty()) {
+            seenSet.addAll(freshApiItems.map { it.id })
+            ReelFrenLog.d("Client.home", "Step 1: API SUCCESS - slug=$slug page=$page raw=${apiItems.size} fresh=${freshApiItems.size}")
+            return freshApiItems
         }
 
+        // If the API returns 0 items, OR if all items were duplicates (meaning freshApiItems is empty),
+        // instantly execute the HTML fallback to scrape the actual website catalog.
         val htmlEndpoint = homeHtmlUrl(slug, page, category)
-        ReelFrenLog.d("Client.home", "Step 2: HTML Fallback - API empty. Attempting slug=$slug page=$page url=$htmlEndpoint")
+        ReelFrenLog.d("Client.home", "Step 2: HTML Fallback - API empty or duplicate. Attempting slug=$slug page=$page url=$htmlEndpoint")
         
         val htmlStr = get(htmlEndpoint, isApiCall = false)
         if (htmlStr.isNullOrEmpty()) {
@@ -536,8 +550,13 @@ object ReelFrenClient {
         }
         
         val htmlItems = ReelFrenParse.homeHtml(htmlStr, slug)
-        ReelFrenLog.d("Client.home", "Step 2: HTML Fallback DONE - slug=$slug page=$page items=${htmlItems.size}")
-        return htmlItems
+        
+        // Deduplicate HTML items so the provider safely stops when the catalog truly ends.
+        val freshHtmlItems = htmlItems.filter { !seenSet.contains(it.id) }
+        seenSet.addAll(freshHtmlItems.map { it.id })
+
+        ReelFrenLog.d("Client.home", "Step 2: HTML Fallback DONE - slug=$slug page=$page raw=${htmlItems.size} fresh=${freshHtmlItems.size}")
+        return freshHtmlItems
     }
 
     suspend fun search(slug: String, term: String): List<HomeItem> {
@@ -655,7 +674,10 @@ object ReelFrenClient {
 
     fun absUrl(value: String): String {
         val clean = value.trim()
-        if (clean.isEmpty()) return ""
+        
+        // FIX: Prevent Next.js internal RSC tokens from being sent to CoilImageLoader resulting in HTTP 403s.
+        if (clean.isEmpty() || clean.startsWith("$")) return ""
+        
         if (clean.startsWith("https://", true) || clean.startsWith("http://", true)) return clean
         if (clean.startsWith("//")) return "https:$clean"
         val base = apiBase()
