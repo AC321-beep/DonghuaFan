@@ -43,11 +43,9 @@ class Anime4iProvider : MainAPI() {
         val url = if (page == 1) {
             "$mainUrl/${request.data}"
         } else {
-            // Force strict WordPress directory pagination (/page/X/) 
-            // bypassing the site's broken ?page=X query parameter.
             if (request.data.contains("?")) {
                 val parts = request.data.split("?", limit = 2)
-                "$mainUrl/${parts[0]}page/$page/?${parts[1]}"
+                "$mainUrl/${parts[0]}?page=$page&${parts[1]}"
             } else {
                 val path = if (request.data.isNotBlank()) "${request.data.trimEnd('/')}/" else ""
                 "$mainUrl/${path}page/$page/"
@@ -62,7 +60,7 @@ class Anime4iProvider : MainAPI() {
             throw e
         } catch (e: Exception) {
             null
-        } ?: return newHomePageResponse(request.name, emptyList(), hasNext = false)
+        } ?: return newHomePageResponse(request.name, emptyList())
 
         val items = document.select(cardSelector)
             .mapNotNull { it.toSearchResult() }
@@ -74,10 +72,7 @@ class Anime4iProvider : MainAPI() {
                 }
             }
 
-        // Use array size instead of trusting the site's broken pagination HTML buttons
-        val hasNext = items.isNotEmpty()
-
-        return newHomePageResponse(request.name, items, hasNext)
+        return newHomePageResponse(request.name, items)
     }
 
     private fun Element.toSearchResult(): AnimeSearchResponse? {
