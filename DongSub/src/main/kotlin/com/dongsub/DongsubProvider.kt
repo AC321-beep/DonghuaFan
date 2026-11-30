@@ -69,15 +69,15 @@ class DongsubProvider : MainAPI() {
         s = s.replace(Regex("\\s*[\\[(][^\\])]*[\\])]\\s*$"), "")
 
         var episode: Int? = null
-        // 2. Explicit episode markers (e.g. Episode 12, Ep 12, Eps.12, #12)
-        Regex("(?i)(?:Episode|Eps?\\.?|Ep\\.?|#)\\s*(\\d+)(?:\\s*-\\s*(?:END|End))?").find(s)?.let { m ->
+        // 2. Explicit episode markers, safely ignoring ranges (e.g. Episode 5-6 -> takes 5)
+        Regex("(?i)(?:Episode|Eps?\\.?|Ep\\.?|#)\\s*(\\d+)(?:\\s*-\\s*\\d+)?(?:\\s*-\\s*(?:END|End))?").find(s)?.let { m ->
             episode = m.groupValues[1].toIntOrNull()
             s = s.removeRange(m.range.first, m.range.last + 1)
         }
         
         // 3. Fallback: Catch trailing number with hyphen (e.g. "One Piece - 1085")
         if (episode == null) {
-            Regex("(?i)\\s+-\\s*(\\d+)\\s*$").find(s)?.let { m ->
+            Regex("(?i)\\s+-\\s*(\\d+)(?:\\s*-\\s*\\d+)?\\s*$").find(s)?.let { m ->
                 episode = m.groupValues[1].toIntOrNull()
                 s = s.removeRange(m.range.first, m.range.last + 1)
             }
@@ -98,7 +98,6 @@ class DongsubProvider : MainAPI() {
         return ParsedTitle(base.ifBlank { raw.trim() }, season, episode)
     }
 
-    // Unified key to strictly group all variations of the same show
     private fun seriesKey(name: String): String {
         return parseTitle(name).base.lowercase().replace(Regex("[^a-z0-9]"), "")
     }
@@ -155,7 +154,6 @@ class DongsubProvider : MainAPI() {
 
             pageLock.withLock {
                 val items = parseCards(doc)
-                    // The magic happens here: skips episodes of a show we've already shown
                     .filter { globallySeenSeries.add(seriesKey(it.name)) }
                     
                 builtPages[next] = PageCache(items, !nextUrl.isNullOrBlank())
@@ -180,8 +178,8 @@ class DongsubProvider : MainAPI() {
     }
 
     private fun Element.toSearchResult(): AnimeSearchResponse? {
-        val a = selectFirst("div.series-title a.home-title")
-            ?: selectFirst("div.bt a.grid2-tt")
+        // Grab the CLEAN title directly from the HTML (e.g. 'Allure Of The Warring Goddess')
+        val a = selectFirst("a.home-title, a.grid2-tt, div.series-title a")
             ?: selectFirst("h3.post-title a")
             ?: selectFirst("a.gbox")
             ?: return null
@@ -196,12 +194,12 @@ class DongsubProvider : MainAPI() {
                 ?: img?.attr("src")?.ifBlank { null }
         )
 
+        // Fixes the "Eps 5-6 HD" bug. Regex("\\d+") guarantees we only grab the '5'
         val epText = selectFirst("span.epsid, span.tipeps span")?.text()
-        val epNum = epText?.replace(Regex("[^0-9]"), "")?.toIntOrNull()
+        val epNum = epText?.let { Regex("\\d+").find(it)?.value?.toIntOrNull() }
 
         val parsed = parseTitle(title)
 
-        // Using `parsed.base` ensures the card shows "One Piece" instead of "One Piece Ep 1000"
         return newAnimeSearchResponse(parsed.base.ifBlank { title }, href, TvType.Anime) {
             this.posterUrl = poster
             addSub(epNum ?: parsed.episode)
@@ -239,7 +237,6 @@ class DongsubProvider : MainAPI() {
 
                 val parsed = parseTitle(title)
 
-                // Using `parsed.base` ensures search results group under the clean show name
                 out.add(newAnimeSearchResponse(parsed.base.ifBlank { title }, href, TvType.Anime) {
                     this.posterUrl = thumb
                     addSub(parsed.episode)
@@ -276,7 +273,6 @@ class DongsubProvider : MainAPI() {
 
         (feedDeferred.await() + htmlDeferred.await())
             .distinctBy { canonicalUrl(it.url) }
-            // Collapses identical base titles (e.g. 10 episodes of "Show" into 1 result)
             .distinctBy { seriesKey(it.name) }
             .sortedWith(compareBy(
                 { !it.name.equals(q, ignoreCase = true) },
