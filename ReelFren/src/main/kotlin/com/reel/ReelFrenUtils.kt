@@ -319,8 +319,19 @@ object ReelFrenClient {
         p += "lang=en"
         if (!omitCvParam) p += "cv=$currentApiVersion"
         if (category.isNotEmpty()) p += "category=${query(category)}"
+        
+        // FIX: Provide BOTH page and offset parameters safely.
+        // Providers like Dramabox ignore offset and strictly demand `page=X`.
+        // Providers like Melolo strictly paginate via `offset=X` and might ignore `page`.
+        // The API backend will safely read whichever parameter that specific provider needs.
+        if (page > 1) {
+            p += "page=$page" 
+        }
         val apiOffset = (page - 1) * 20
-        if (apiOffset > 0) p += "offset=$apiOffset"
+        if (apiOffset > 0) {
+            p += "offset=$apiOffset"
+        }
+        
         return "${apiBase()}/api/home?${p.joinToString("&")}"
     }
 
@@ -671,6 +682,7 @@ object ReelFrenParse {
     private val chipEpRegex = Regex("""(\d+)(?:<!-- -->)?\s*Episode""", RegexOption.IGNORE_CASE)
     private val nextJsEpCountRegex = Regex(""""episodes"\s*:\s*(\d+)""")
     private val totalEpCountRegex = Regex(""""totalEpisodes"\s*:\s*(\d+)""")
+    private val videoSrcRegex = Regex("""<video[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
 
     private fun clean(o: JSONObject, vararg keys: String): String {
         for (key in keys) {
