@@ -39,13 +39,14 @@ class Anime4iProvider : MainAPI() {
         "anime/?status=&type=&order=popular" to "Popular Today"
     )
 
-    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+   override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        // Strictly mimicking the site's native pagination from the HTML: "?page=2&status=..."
         val url = if (page == 1) {
             "$mainUrl/${request.data}"
         } else {
             if (request.data.contains("?")) {
                 val parts = request.data.split("?", limit = 2)
-                "$mainUrl/${parts[0]}page/$page/?${parts[1]}"
+                "$mainUrl/${parts[0]}?page=$page&${parts[1]}"
             } else {
                 val path = if (request.data.isNotBlank()) "${request.data.trimEnd('/')}/" else ""
                 "$mainUrl/${path}page/$page/"
@@ -61,6 +62,20 @@ class Anime4iProvider : MainAPI() {
         } catch (e: Exception) {
             null
         } ?: return newHomePageResponse(request.name, emptyList())
+
+        val items = document.select(cardSelector)
+            .mapNotNull { it.toSearchResult() }
+            .distinctBy { 
+                // Fallback protection just in case a direct episode link slips in
+                if (it.url.contains("-episode-")) {
+                    it.url.substringBefore("-episode-")
+                } else {
+                    it.url
+                }
+            }
+
+        return newHomePageResponse(request.name, items)
+    }
 
         val items = document.select(cardSelector)
             .mapNotNull { it.toSearchResult() }
