@@ -368,45 +368,48 @@ class DailymotionCustom : ExtractorApi() {
     override val mainUrl = "https://www.dailymotion.com"
     override val requiresReferer = false
 
-    override suspend fun getUrl(url: String, referer: String?, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit) {
+    override suspend fun getUrl(
+        url: String,
+        referer: String?,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        val videoId = url.substringAfterLast("/").substringBefore("?")
+        if (videoId.isBlank()) return
+        
         try {
-            val videoId = url.substringAfterLast("/").substringBefore("?")
-            if (videoId.isBlank()) return
-            
-            // Bypass the web player and directly access Dailymotion's private metadata JSON API
+            // Method 1: Dailymotion's private metadata API
             val metadataUrl = "https://www.dailymotion.com/player/metadata/video/$videoId"
-            
             val response = app.get(metadataUrl).parsedSafe<DailymotionResponse>()
             val autoUrl = response?.qualities?.auto?.firstOrNull()?.url
             
             if (!autoUrl.isNullOrBlank()) {
-                // generateM3u8 will automatically map all resolutions inside the playlist
-                M3u8Helper.generateM3u8(
-                    name,
-                    autoUrl,
-                    mainUrl
-                ).forEach(callback)
+                M3u8Helper.generateM3u8(name, autoUrl, mainUrl).forEach(callback)
+            } else {
+                // Method 2: HTML Fallback if API is blocked, age-restricted, or returns empty
+                val html = app.get("https://www.dailymotion.com/embed/video/$videoId").text
+                val m3u8Regex = Regex(""""url":"([^"]+\.m3u8[^"]*)"""").find(html)?.groupValues?.get(1)
+                
+                if (m3u8Regex != null) {
+                    val cleanM3u8 = m3u8Regex.replace("\\/", "/")
+                    M3u8Helper.generateM3u8(name, cleanM3u8, mainUrl).forEach(callback)
+                } else {
+                    Log.e("Anime4iDebug", "DailymotionCustom | Both API and HTML fallback failed for: $videoId")
+                }
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Dailymotion custom extractor failed", e)
+            Log.e("Anime4iDebug", "DailymotionCustom failed", e)
         }
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
-    private data class DailymotionResponse(
-        val qualities: DailymotionQualities? = null
-    )
+    private data class DailymotionResponse(val qualities: DailymotionQualities? = null)
 
     @JsonIgnoreProperties(ignoreUnknown = true)
-    private data class DailymotionQualities(
-        val auto: List<DailymotionStream>? = null
-    )
+    private data class DailymotionQualities(val auto: List<DailymotionStream>? = null)
 
     @JsonIgnoreProperties(ignoreUnknown = true)
-    private data class DailymotionStream(
-        val type: String? = null,
-        val url: String? = null
-    )
+    private data class DailymotionStream(val type: String? = null, val url: String? = null)
 }
 
 class OkRuCustom : ExtractorApi() {
