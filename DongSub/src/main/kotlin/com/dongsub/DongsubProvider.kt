@@ -1,5 +1,7 @@
 package com.dongsub
 
+import android.util.Log
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
 import kotlinx.coroutines.CancellationException
@@ -11,6 +13,8 @@ import org.json.JSONObject
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
+
+private const val TAG = "DongsubDebug"
 
 class DongsubProvider : MainAPI() {
     override var mainUrl = "https://www.dongsub.net"
@@ -424,70 +428,104 @@ class DongsubProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
+        Log.e(TAG, "==== loadLinks START ====")
+        Log.e(TAG, "Fetching data URL: $data")
+        
         val doc = try {
             app.get(data, headers = defaultHeaders).document
-        } catch (_: Exception) { return false }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to fetch document: ${e.message}")
+            return false 
+        }
 
         var handled = false
         val seen = mutableSetOf<String>()
 
         suspend fun resolve(rawUrl: String) {
+            Log.e(TAG, "resolve() called with rawUrl: $rawUrl")
             var url = rawUrl.trim().replace("\\/", "/").replace("\\\"", "").replace("&amp;", "&").trim('"', '\'', ' ')
-            if (url.isBlank() || url.startsWith("about:") || url.startsWith("data:") || url.startsWith("javascript:")) return
+            
+            if (url.isBlank() || url.startsWith("about:") || url.startsWith("data:") || url.startsWith("javascript:")) {
+                Log.e(TAG, "resolve() aborting: URL is blank or invalid scheme.")
+                return
+            }
             
             if (url.startsWith("//")) url = "https:$url"
-            else if (!url.startsWith("http")) return
+            else if (!url.startsWith("http")) {
+                Log.e(TAG, "resolve() aborting: URL does not start with http. ($url)")
+                return
+            }
             
-            if (!seen.add(url)) return
+            if (!seen.add(url)) {
+                Log.e(TAG, "resolve() aborting: URL already seen. ($url)")
+                return
+            }
+
+            Log.e(TAG, "resolve() processing clean URL: $url")
 
             if (url.contains("dailymotion.com", true) || url.contains("dai.ly", true) || url.contains("geo.dailymotion.com", true)) {
                 try {
+                    Log.e(TAG, "Routing to DailymotionCustomDong...")
                     DailymotionCustomDong().getUrl(url, mainUrl, subtitleCallback) {
+                        Log.e(TAG, "DailymotionCustomDong yielded link: ${it.url}")
                         callback(it)
                         handled = true
                     }
                 } catch (e: Exception) {
+                    Log.e(TAG, "DailymotionCustomDong crashed, falling back to native.", e)
                     loadExtractor(url, referer = mainUrl, subtitleCallback, callback)
                     handled = true
                 }
             } else {
                 try {
+                    Log.e(TAG, "Routing to native loadExtractor...")
                     loadExtractor(url, referer = mainUrl, subtitleCallback, callback)
                     handled = true
-                } catch (_: Exception) {}
+                } catch (e: Exception) {
+                    Log.e(TAG, "Native loadExtractor crashed.", e)
+                }
             }
         }
 
         // 1. Visible iframes
-        doc.select("iframe").forEach { iframe ->
+        val iframes = doc.select("iframe")
+        Log.e(TAG, "Found ${iframes.size} visible iframes.")
+        iframes.forEach { iframe ->
             val src = iframe.attr("data-litespeed-src").ifBlank { iframe.attr("data-src") }.ifBlank { iframe.attr("src") }
+            Log.e(TAG, "Visible iframe src extracted: $src")
             if (src.isNotBlank()) resolve(src)
         }
 
         // 2. Mirrors & Selectors
-        doc.select("select#selectServ option[value], .mobius option[value], .mirror option[data-em]").forEach { opt ->
+        val options = doc.select("select#selectServ option[value], .mobius option[value], .mirror option[data-em]")
+        Log.e(TAG, "Found ${options.size} dropdown options.")
+        options.forEach { opt ->
             val raw = opt.attr("value").ifBlank { opt.attr("data-em") }.trim()
+            Log.e(TAG, "Dropdown option raw value: $raw")
             if (raw.isNotBlank()) {
-                // FIXED REGEX to catch 'k' IDs like k5LF4ahAy9SS6KNbW3A
                 val dmId = Regex("""[?&]video=([a-zA-Z0-9_-]+)""", RegexOption.IGNORE_CASE).find(raw)?.groupValues?.getOrNull(1)
                 if (dmId != null) {
+                    Log.e(TAG, "Regex caught dmId from dropdown: $dmId")
                     resolve("https://www.dailymotion.com/video/$dmId")
                 } else if (raw.matches(Regex("""(?i)^[kx][a-z0-9_-]{6,16}$"""))) {
+                    Log.e(TAG, "Regex caught raw dmId format from dropdown: $raw")
                     resolve("https://www.dailymotion.com/video/$raw")
                 } else {
+                    Log.e(TAG, "Sending raw dropdown value to resolve.")
                     resolve(raw)
                 }
             }
         }
 
-        // 3. The Hex-Decoder Pipeline (Finds the hidden Dailymotion array)
+        // 3. The Hex-Decoder Pipeline
+        Log.e(TAG, "Starting Hex-Decoder Pipeline...")
         val hexDecodedHtml = doc.html().replace(Regex("""\\x([0-9a-fA-F]{2})""")) {
             it.groupValues[1].toIntOrNull(16)?.toChar()?.toString() ?: it.value
         }
         val htmlUnescaped = hexDecodedHtml.replace("\\/", "/").replace("\\\"", "\"").replace("&amp;", "&")
 
         val rawUrlRegex = Regex("""(?:https?:)?//[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/[^"'\s<>\\]+""")
-        rawUrlRegex.findAll(htmlUnescaped)
+        val foundUrls = rawUrlRegex.findAll(htmlUnescaped)
             .map { it.value.trimEnd('"', '\'', ')', ';', ',') }
             .filter { u ->
                 u.contains("dailymotion.com", true) || 
@@ -495,10 +533,15 @@ class DongsubProvider : MainAPI() {
                 u.contains("ok.ru", true) || 
                 u.contains("youtube.com", true) ||
                 u.contains("youtu.be", true)
-            }.distinct().forEach { u ->
-                resolve(u)
-            }
+            }.distinct().toList()
+            
+        Log.e(TAG, "Hex-Decoder found ${foundUrls.size} valid target URLs.")
+        foundUrls.forEach { u ->
+            Log.e(TAG, "Hex-Decoder URL sent to resolve: $u")
+            resolve(u)
+        }
 
+        Log.e(TAG, "==== loadLinks END ====")
         return handled
     }
 }
@@ -518,39 +561,52 @@ class DailymotionCustomDong : ExtractorApi() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
-        // Accepts both 'x' and 'k' type video IDs safely
+        Log.e(TAG, "--- DailymotionCustomDong START ---")
+        Log.e(TAG, "DailymotionCustomDong processing URL: $url")
+        
         var videoId = Regex("""[?&]video=([a-zA-Z0-9_-]+)""").find(url)?.groupValues?.get(1)
         if (videoId == null) videoId = Regex("""/video/([a-zA-Z0-9_-]+)""").find(url)?.groupValues?.get(1)
         if (videoId == null) videoId = Regex("""dai\.ly/([a-zA-Z0-9_-]+)""").find(url)?.groupValues?.get(1)
         if (videoId == null) videoId = Regex("""(?:embed/)?(?:video|html|player)/([a-zA-Z0-9_-]+)""").find(url)?.groupValues?.get(1)
-        if (videoId.isNullOrBlank()) return
+        
+        if (videoId.isNullOrBlank()) {
+            Log.e(TAG, "DailymotionCustomDong: Failed to extract videoId from URL.")
+            return
+        }
+        
+        Log.e(TAG, "DailymotionCustomDong extracted videoId: $videoId")
         
         try {
-            // Apply Dongsub specific robust embedder credentials to bypass domain locks on private videos
             val encodedEmbedder = URLEncoder.encode("https://www.dongsub.net/", "UTF-8")
             val metadataUrl = "https://www.dailymotion.com/player/metadata/video/$videoId?embedder=$encodedEmbedder&app=com.dailymotion.neon&locale=en_US&is_native_app=0"
             
+            // To figure out if it needs a specific player ID, we will log the API response strictly
             val headers = mapOf(
                 "Referer" to "https://geo.dailymotion.com/player/xofxc.html?video=$videoId",
                 "Origin"  to "https://geo.dailymotion.com",
             )
             
-            val response = app.get(metadataUrl, headers = headers).parsedSafe<DailymotionResponseDong>()
+            Log.e(TAG, "DailymotionCustomDong executing API request to: $metadataUrl")
+            val responseReq = app.get(metadataUrl, headers = headers)
+            Log.e(TAG, "DailymotionCustomDong API Status Code: ${responseReq.code}")
+            Log.e(TAG, "DailymotionCustomDong API Raw Body preview: ${responseReq.text.take(500)}")
             
-            // Subtitle Extraction
-            response?.subtitles?.data?.forEach { (key, subData) ->
+            val response = AppUtils.parseJson<DailymotionResponseDong>(responseReq.text)
+            
+            response.subtitles?.data?.forEach { (key, subData) ->
                 val label = subData.label?.takeIf { it.isNotBlank() } ?: key
                 subData.urls?.forEach { subUrl ->
                     if (subUrl.isNotBlank()) {
+                        Log.e(TAG, "Yielding subtitle: $label -> $subUrl")
                         subtitleCallback(SubtitleFile(label, subUrl))
                     }
                 }
             }
 
-            val autoUrl = response?.qualities?.auto?.firstOrNull()?.url
+            val autoUrl = response.qualities?.auto?.firstOrNull()?.url
             
-            // Push the single Auto link to prevent ExoPlayer from stripping split-HLS audio
             if (!autoUrl.isNullOrBlank()) {
+                Log.e(TAG, "DailymotionCustomDong found Auto URL via API: $autoUrl")
                 callback(
                     newExtractorLink(
                         name = name,
@@ -562,11 +618,15 @@ class DailymotionCustomDong : ExtractorApi() {
                     }
                 )
             } else {
-                val html = app.get("https://www.dailymotion.com/embed/video/$videoId").text
-                val m3u8Regex = Regex(""""url":"([^"]+\.m3u8[^"]*)"""").find(html)?.groupValues?.get(1)
+                Log.e(TAG, "DailymotionCustomDong API failed to find Auto URL. Executing HTML Fallback...")
+                val htmlResponse = app.get("https://www.dailymotion.com/embed/video/$videoId")
+                Log.e(TAG, "DailymotionCustomDong HTML Fallback Status Code: ${htmlResponse.code}")
+                
+                val m3u8Regex = Regex(""""url":"([^"]+\.m3u8[^"]*)"""").find(htmlResponse.text)?.groupValues?.get(1)
                 
                 if (m3u8Regex != null) {
                     val cleanM3u8 = m3u8Regex.replace("\\/", "/")
+                    Log.e(TAG, "DailymotionCustomDong HTML Fallback successfully found m3u8: $cleanM3u8")
                     callback(
                         newExtractorLink(
                             name = name,
@@ -577,34 +637,39 @@ class DailymotionCustomDong : ExtractorApi() {
                             this.referer = mainUrl
                         }
                     )
+                } else {
+                    Log.e(TAG, "DailymotionCustomDong HTML Fallback failed to find an m3u8 URL in the page source.")
                 }
             }
-        } catch (e: Exception) {}
+        } catch (e: Exception) {
+            Log.e(TAG, "DailymotionCustomDong FATAL ERROR", e)
+        }
+        Log.e(TAG, "--- DailymotionCustomDong END ---")
     }
 
-    @com.fasterxml.jackson.annotation.JsonIgnoreProperties(ignoreUnknown = true)
+    @JsonIgnoreProperties(ignoreUnknown = true)
     private data class DailymotionResponseDong(
         val qualities: DailymotionQualitiesDong? = null,
         val subtitles: DailymotionSubtitlesDong? = null
     )
 
-    @com.fasterxml.jackson.annotation.JsonIgnoreProperties(ignoreUnknown = true)
+    @JsonIgnoreProperties(ignoreUnknown = true)
     private data class DailymotionSubtitlesDong(
         val data: Map<String, DailymotionSubtitleData>? = null
     )
 
-    @com.fasterxml.jackson.annotation.JsonIgnoreProperties(ignoreUnknown = true)
+    @JsonIgnoreProperties(ignoreUnknown = true)
     private data class DailymotionSubtitleData(
         val label: String? = null,
         val urls: List<String>? = null
     )
 
-    @com.fasterxml.jackson.annotation.JsonIgnoreProperties(ignoreUnknown = true)
+    @JsonIgnoreProperties(ignoreUnknown = true)
     private data class DailymotionQualitiesDong(
         val auto: List<DailymotionStreamDong>? = null
     )
 
-    @com.fasterxml.jackson.annotation.JsonIgnoreProperties(ignoreUnknown = true)
+    @JsonIgnoreProperties(ignoreUnknown = true)
     private data class DailymotionStreamDong(
         val type: String? = null, 
         val url: String? = null
