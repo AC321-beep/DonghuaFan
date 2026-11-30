@@ -40,10 +40,11 @@ class Anime4iProvider : MainAPI() {
     )
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        // Restored: Proper WP pagination structure to prevent dropping "order=popular" on page 2
         val url = if (page == 1) {
             "$mainUrl/${request.data}"
         } else {
+            // Force strict WordPress directory pagination (/page/X/) 
+            // bypassing the site's broken ?page=X query parameter.
             if (request.data.contains("?")) {
                 val parts = request.data.split("?", limit = 2)
                 "$mainUrl/${parts[0]}page/$page/?${parts[1]}"
@@ -73,8 +74,8 @@ class Anime4iProvider : MainAPI() {
                 }
             }
 
-        // Restored: Strict check for the native "Next" button to prevent infinite pagination looping
-        val hasNext = document.selectFirst(".hpage a.r") != null
+        // Use array size instead of trusting the site's broken pagination HTML buttons
+        val hasNext = items.isNotEmpty()
 
         return newHomePageResponse(request.name, items, hasNext)
     }
