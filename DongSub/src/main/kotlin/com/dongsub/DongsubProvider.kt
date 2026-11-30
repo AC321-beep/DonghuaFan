@@ -37,12 +37,6 @@ class DongsubProvider : MainAPI() {
             "donghua", "anime", "episode", "episodes", "series",
             "movie", "movies", "ongoing", "completed", "ova", "ona"
         )
-        
-        // Dailymotion extraction constants
-        const val DEFAULT_DM_PLAYER_ID = "xofxc"
-        val dmVideoIdRegex = Regex("""[?&]video=(x[a-zA-Z0-9]+)""", RegexOption.IGNORE_CASE)
-        val dmEmbedPathRegex = Regex("""/(?:embed/)?(?:video|html|player)/(x[a-zA-Z0-9]+)""", RegexOption.IGNORE_CASE)
-        val daiLyPathRegex = Regex("""dai\.ly/(x[a-zA-Z0-9]+)""", RegexOption.IGNORE_CASE)
     }
 
     private val pageLock = Mutex()
@@ -446,7 +440,7 @@ class DongsubProvider : MainAPI() {
             
             if (!seen.add(url)) return
 
-            if (url.contains("dailymotion.com", true) || url.contains("dai.ly", true)) {
+            if (url.contains("dailymotion.com", true) || url.contains("dai.ly", true) || url.contains("geo.dailymotion.com", true)) {
                 try {
                     DailymotionCustomDong().getUrl(url, mainUrl, subtitleCallback) {
                         callback(it)
@@ -474,10 +468,11 @@ class DongsubProvider : MainAPI() {
         doc.select("select#selectServ option[value], .mobius option[value], .mirror option[data-em]").forEach { opt ->
             val raw = opt.attr("value").ifBlank { opt.attr("data-em") }.trim()
             if (raw.isNotBlank()) {
-                val dmId = dmVideoIdRegex.find(raw)?.groupValues?.getOrNull(1)
+                // FIXED REGEX to catch 'k' IDs like k5LF4ahAy9SS6KNbW3A
+                val dmId = Regex("""[?&]video=([a-zA-Z0-9_-]+)""", RegexOption.IGNORE_CASE).find(raw)?.groupValues?.getOrNull(1)
                 if (dmId != null) {
                     resolve("https://www.dailymotion.com/video/$dmId")
-                } else if (raw.matches(Regex("""(?i)^x[a-z0-9]{6,12}$"""))) {
+                } else if (raw.matches(Regex("""(?i)^[kx][a-z0-9_-]{6,16}$"""))) {
                     resolve("https://www.dailymotion.com/video/$raw")
                 } else {
                     resolve(raw)
@@ -523,15 +518,24 @@ class DailymotionCustomDong : ExtractorApi() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
+        // Accepts both 'x' and 'k' type video IDs safely
         var videoId = Regex("""[?&]video=([a-zA-Z0-9_-]+)""").find(url)?.groupValues?.get(1)
         if (videoId == null) videoId = Regex("""/video/([a-zA-Z0-9_-]+)""").find(url)?.groupValues?.get(1)
         if (videoId == null) videoId = Regex("""dai\.ly/([a-zA-Z0-9_-]+)""").find(url)?.groupValues?.get(1)
-        if (videoId == null) videoId = Regex("""(?:embed/)?(?:video|html|player)/(x[a-zA-Z0-9]+)""").find(url)?.groupValues?.get(1)
+        if (videoId == null) videoId = Regex("""(?:embed/)?(?:video|html|player)/([a-zA-Z0-9_-]+)""").find(url)?.groupValues?.get(1)
         if (videoId.isNullOrBlank()) return
         
         try {
-            val metadataUrl = "https://www.dailymotion.com/player/metadata/video/$videoId"
-            val response = app.get(metadataUrl).parsedSafe<DailymotionResponseDong>()
+            // Apply Dongsub specific robust embedder credentials to bypass domain locks on private videos
+            val encodedEmbedder = URLEncoder.encode("https://www.dongsub.net/", "UTF-8")
+            val metadataUrl = "https://www.dailymotion.com/player/metadata/video/$videoId?embedder=$encodedEmbedder&app=com.dailymotion.neon&locale=en_US&is_native_app=0"
+            
+            val headers = mapOf(
+                "Referer" to "https://geo.dailymotion.com/player/xofxc.html?video=$videoId",
+                "Origin"  to "https://geo.dailymotion.com",
+            )
+            
+            val response = app.get(metadataUrl, headers = headers).parsedSafe<DailymotionResponseDong>()
             
             // Subtitle Extraction
             response?.subtitles?.data?.forEach { (key, subData) ->
@@ -545,6 +549,7 @@ class DailymotionCustomDong : ExtractorApi() {
 
             val autoUrl = response?.qualities?.auto?.firstOrNull()?.url
             
+            // Push the single Auto link to prevent ExoPlayer from stripping split-HLS audio
             if (!autoUrl.isNullOrBlank()) {
                 callback(
                     newExtractorLink(
