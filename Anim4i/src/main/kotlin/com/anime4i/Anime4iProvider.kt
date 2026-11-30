@@ -15,6 +15,9 @@ import org.jsoup.nodes.Element
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 
+// File-level private constant: accessible by all classes in this file
+private const val TAG = "Anime4iDebug"
+
 class Anime4iProvider : MainAPI() {
     override var mainUrl = "https://anime4i.com"
     override var name = "Anime4i"
@@ -25,7 +28,6 @@ class Anime4iProvider : MainAPI() {
 
     private companion object {
         const val PAGE_FETCH_TIMEOUT_MS = 15_000L
-        const val TAG = "Anime4iDebug"
     }
 
     private val defaultHeaders = mapOf(
@@ -221,7 +223,9 @@ class Anime4iProvider : MainAPI() {
                 Regex("""\d+(?:\.\d+)?""").findAll(episodeText).lastOrNull()?.value?.toFloatOrNull()?.toInt()
             }
 
-                val cleanName = if (epNum != null) "Episode $epNum" else episodeText.trim()
+            // CloudStream UI already prefixes the episode number ("1. ") automatically.
+            val cleanName = if (epNum != null) "Episode $epNum" else episodeText.trim()
+
             newEpisode(href) {
                 this.name = cleanName
                 this.episode = epNum
@@ -299,20 +303,15 @@ class Anime4iProvider : MainAPI() {
                 finalUrl = "https://$finalUrl"
             }
 
-            // FIXED: Robust Dailymotion ID extraction (prevents grabbing "geo" from subdomain)
             if (finalUrl.contains("dailymotion.com") || finalUrl.contains("dai.ly")) {
-                // 1. Try ?video=ID (used by geo.dailymotion.com/player.html?video=x...)
                 var videoId = Regex("""[?&]video=([a-zA-Z0-9_-]+)""").find(finalUrl)?.groupValues?.get(1)
-                // 2. Try /video/ID path
                 if (videoId == null) {
                     videoId = Regex("""/video/([a-zA-Z0-9_-]+)""").find(finalUrl)?.groupValues?.get(1)
                 }
-                // 3. Try dai.ly/ID
                 if (videoId == null) {
                     videoId = Regex("""dai\.ly/([a-zA-Z0-9_-]+)""").find(finalUrl)?.groupValues?.get(1)
                 }
 
-                // Ensure we didn't accidentally grab "geo" or "player" from the URL
                 if (videoId != null && videoId != "geo" && videoId != "player") {
                     finalUrl = "https://www.dailymotion.com/embed/video/$videoId"
                 } else {
