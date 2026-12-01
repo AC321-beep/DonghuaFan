@@ -40,18 +40,58 @@ object AniList {
         format
     """
 
-    private suspend fun post(query: String, vars: Map<String, Any?>): JSONObject? =
-        withTimeoutOrNull(15_000L) {
-            runCatching {
-                JSONObject(
-                    app.post(
-                        ENDPOINT,
-                        headers = mapOf("Content-Type" to "application/json", "Accept" to "application/json"),
-                        json = mapOf("query" to query, "variables" to vars)
-                    ).text
+    private suspend fun post(query: String, vars: Map<String, Any?>): JSONObject? {
+        DhLog.d("AniList") { "POSTing to $ENDPOINT with vars: $vars" }
+        
+        return withTimeoutOrNull(15_000L) {
+            try {
+                val response = app.post(
+                    ENDPOINT,
+                    headers = mapOf(
+                        "Content-Type" to "application/json",
+                        "Accept" to "application/json",
+                        "User-Agent" to DhCf.ua()
+                    ),
+                    json = mapOf("query" to query, "variables" to vars)
                 )
-            }.getOrNull()
+                
+                val text = response.text
+                DhLog.d("AniList") { "Response Code: ${response.code} | Body: ${text.take(300)}" }
+                
+                // Check if we got a CF challenge instead of JSON
+                if (response.code in listOf(403, 503) || 
+                    text.contains("just a moment", ignoreCase = true) ||
+                    text.contains("checking your browser", ignoreCase = true) ||
+                    text.contains("cf-browser-verification", ignoreCase = true)) {
+                    
+                    DhLog.e("AniList", "Cloudflare challenge detected for AniList API")
+                    
+                    // Try to solve CF challenge
+                    if (DhCf.solve(ENDPOINT)) {
+                        DhLog.d("AniList") { "CF solve successful, retrying request" }
+                        val retryResponse = app.post(
+                            ENDPOINT,
+                            headers = mapOf(
+                                "Content-Type" to "application/json",
+                                "Accept" to "application/json",
+                                "User-Agent" to DhCf.ua()
+                            ),
+                            json = mapOf("query" to query, "variables" to vars)
+                        )
+                        return@withTimeoutOrNull JSONObject(retryResponse.text)
+                    } else {
+                        DhLog.e("AniList", "CF solve failed, returning null")
+                        return@withTimeoutOrNull null
+                    }
+                }
+                
+                JSONObject(text)
+            } catch (e: Exception) {
+                DhLog.e("AniList", "API Request failed for vars: $vars", e)
+                null
+            }
         }
+    }
 
     private fun parse(m: JSONObject): AlMedia {
         val t = m.optJSONObject("title")
@@ -91,6 +131,7 @@ object AniList {
         val pg = root.optJSONObject("data")?.optJSONObject("Page") ?: return emptyList<AlMedia>() to false
         val arr = pg.optJSONArray("media") ?: return emptyList<AlMedia>() to false
         val list = (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(::parse) }
+        DhLog.d("AniList") { "page() returned ${list.size} items" }
         return list to (pg.optJSONObject("pageInfo")?.optBoolean("hasNextPage") ?: false)
     }
 
@@ -106,8 +147,9 @@ object AniList {
         val root = post(q, mapOf("page" to pageNum, "s" to query)) ?: return emptyList<AlMedia>() to false
         val pg = root.optJSONObject("data")?.optJSONObject("Page") ?: return emptyList<AlMedia>() to false
         val arr = pg.optJSONArray("media") ?: return emptyList<AlMedia>() to false
-        return (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(::parse) } to
-            (pg.optJSONObject("pageInfo")?.optBoolean("hasNextPage") ?: false)
+        val list = (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(::parse) }
+        DhLog.d("AniList") { "search() returned ${list.size} items for query: $query" }
+        return list to (pg.optJSONObject("pageInfo")?.optBoolean("hasNextPage") ?: false)
     }
 
     suspend fun media(id: Int): AlMedia? {
@@ -139,18 +181,19 @@ class DonghuaProvider : MainAPI() {
 
     override val mainPage = mainPageOf(*cats.keys.map { it to it }.toTypedArray())
 
-   // In toSearch() - use addSub() instead of direct assignment
-private fun AlMedia.toSearch(): AnimeSearchResponse =
-    newAnimeSearchResponse(display(), "al:$id", TvType.Anime) {
-        posterUrl = cover
-        year = this@toSearch.year
-        if (format == "MOVIE") type = TvType.AnimeMovie
-        addSub(this@toSearch.episodes ?: 0)  
-    }
+    private fun AlMedia.toSearch(): AnimeSearchResponse =
+        newAnimeSearchResponse(display(), "al:$id", TvType.Anime) {
+            posterUrl = cover
+            year = this@toSearch.year
+            if (format == "MOVIE") type = TvType.AnimeMovie
+            addSub(this@toSearch.episodes ?: 0)
+        }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        DhLog.d("Provider") { "getMainPage() called for: ${request.name} (page $page)" }
         val c = cats[request.name] ?: cats.getValue("Trending")
         val (items, next) = AniList.page(c.sort, c.format, c.status, page)
+        DhLog.d("Provider") { "getMainPage() returning ${items.size} items" }
         return newHomePageResponse(
             HomePageList(request.name, items.map { it.toSearch() }, false),
             hasNext = next
@@ -158,11 +201,14 @@ private fun AlMedia.toSearch(): AnimeSearchResponse =
     }
 
     override suspend fun search(query: String, page: Int): SearchResponseList {
+        DhLog.d("Provider") { "search() called for: $query (page $page)" }
         val (items, next) = AniList.search(query, page)
+        DhLog.d("Provider") { "search() returning ${items.size} items" }
         return newSearchResponseList(items.map { it.toSearch() }, next)
     }
 
-      override suspend fun load(url: String): LoadResponse {
+    override suspend fun load(url: String): LoadResponse {
+        DhLog.d("Provider") { "load() called for: $url" }
         val id = url.removePrefix("al:").toIntOrNull() ?: throw ErrorLoadingException("Bad id: $url")
         val m = AniList.media(id) ?: throw ErrorLoadingException("AniList lookup failed")
 
@@ -170,14 +216,17 @@ private fun AlMedia.toSearch(): AnimeSearchResponse =
         var eps = if (src != null) DhRegistry.episodes(src, id) else emptyList()
 
         if (eps.isEmpty() && !DhPrefs.isMissing(id)) {
+            DhLog.d("Provider") { "Resolving episodes for: ${m.display()}" }
             val resolved = DhRegistry.resolve(m.allTitles(), m.year)
             if (resolved != null) {
                 DhPrefs.putMapping(id, resolved)
                 DhPrefs.clearMissing(id)
                 src = resolved
                 eps = DhRegistry.episodes(resolved, id)
+                DhLog.d("Provider") { "Resolved to ${resolved.siteId} with ${eps.size} episodes" }
             } else {
                 DhPrefs.markMissing(id)
+                DhLog.d("Provider") { "No source found for: ${m.display()}" }
             }
         }
 
@@ -199,12 +248,11 @@ private fun AlMedia.toSearch(): AnimeSearchResponse =
             plot = m.description
             tags = m.genres
             year = m.year
-            // ✅ FIXED: Suppress both DEPRECATION and DEPRECATION_ERROR to bypass the private Score constructor issue
             @Suppress("DEPRECATION", "DEPRECATION_ERROR")
             rating = m.score
             addEpisodes(DubStatus.Subbed, tagged)
         }
-    } // ✅ FIXED: This closing brace was missing, which caused loadLinks to become a "local function"
+    }
 
     override suspend fun loadLinks(
         data: String,
@@ -212,6 +260,7 @@ private fun AlMedia.toSearch(): AnimeSearchResponse =
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
+        DhLog.d("Provider") { "loadLinks() called for: $data" }
         if (!data.startsWith("dh::")) return false
         val rest = data.removePrefix("dh::")
         val siteId = rest.substringBefore("::")
