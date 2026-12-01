@@ -220,3 +220,4 @@ private fun AlMedia.toSearch(): AnimeSearchResponse =
         val scraper = DhRegistry.byId(siteId) ?: return false
         return scraper.fetchLinks(payload, subtitleCallback, callback)
     }
+}
