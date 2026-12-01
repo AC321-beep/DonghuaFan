@@ -120,7 +120,7 @@ object AniList {
 // ────────────────────── MainAPI ──────────────────────
 class DonghuaProvider : MainAPI() {
     override var mainUrl = "https://anilist.co"
-    override var name = "Donghua"
+    override var name = "DonghuaAggregator"
     override var lang = "zh"
     override val hasMainPage = true
     override val hasQuickSearch = true
