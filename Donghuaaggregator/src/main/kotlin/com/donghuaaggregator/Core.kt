@@ -17,20 +17,42 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 // ────────────────────────────── Logger ──────────────────────────────
+// In Core.kt
+
 object DhLog {
     @Volatile var verbose: Boolean = false
-    private const val TAG = "Donghua"
+    private const val TAG = "DonghuaAggregator"
+    
     fun init(ctx: Context) {
-        verbose = ctx.getSharedPreferences("donghua_settings", Context.MODE_PRIVATE).getBoolean("verbose", false)
+        try {
+            verbose = ctx.getSharedPreferences("donghua_settings", Context.MODE_PRIVATE).getBoolean("verbose", false)
+            // Force a log on startup to prove the logger is alive
+            Log.i(TAG, "Logger initialized. Verbose mode: $verbose")
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to initialize logger", e)
+        }
     }
+
     fun setVerbose(ctx: Context, on: Boolean) {
         verbose = on
         ctx.getSharedPreferences("donghua_settings", Context.MODE_PRIVATE).edit().putBoolean("verbose", on).apply()
+        Log.i(TAG, "Verbose logging set to: $on")
     }
-    // ✅ FIXED: Removed 'inline' to prevent public-API visibility errors
-    fun d(tag: String, msg: () -> String) { if (verbose) Log.d("$TAG/$tag", msg()) }
-    fun i(tag: String, msg: String) { Log.i("$TAG/$tag", msg) }
-    fun e(tag: String, msg: String, t: Throwable? = null) { if (t != null) Log.e("$TAG/$tag", msg, t) else Log.e("$TAG/$tag", msg) }
+
+    // 'd' is for debug (only shows if verbose is ON)
+    fun d(tag: String, msg: () -> String) { 
+        if (verbose) Log.d("$TAG/$tag", msg()) 
+    }
+
+    // 'i' is for info (always shows)
+    fun i(tag: String, msg: String) { 
+        Log.i("$TAG/$tag", msg) 
+    }
+
+    // 'e' is for error (always shows, even if verbose is OFF)
+    fun e(tag: String, msg: String, t: Throwable? = null) { 
+        if (t != null) Log.e("$TAG/$tag", msg, t) else Log.e("$TAG/$tag", msg) 
+    }
 }
 
 // ────────────────────────────── URL Helpers ──────────────────────────────
