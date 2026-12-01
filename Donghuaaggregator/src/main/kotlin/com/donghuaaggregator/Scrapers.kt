@@ -50,12 +50,58 @@ internal fun Element.iframeSrc(): String? = listOf(attr("data-lazy-src"), attr("
     it.isNotBlank() && !it.equals("about:blank", true) && !it.startsWith("data:", true) && !it.startsWith("javascript:", true)
 }?.trim()
 
+// ────────────────────────── Router (URL normalization + extractor dispatch) ──────────────────────────
+
 object Router {
-    // ... (Keep your existing Router logic exactly as it was) ...
+    private val RE_DM_TOKEN = Regex("""[?&]video=([a-zA-Z0-9_-]+)""")
+    private val RE_OK_ID = Regex("""/video(?:embed)?/(\d+)""")
+
+    fun normalize(raw: String, base: String): String {
+        var u = raw.trim().replace("\\/", "/")
+        when {
+            u.startsWith("//") -> u = "https:$u"
+            u.startsWith("/") -> u = base.trimEnd('/') + u
+            !u.startsWith("http") -> u = "https://$u"
+        }
+        if (u.contains("dailymotion", true) && !u.contains("ok.ru", true)) {
+            RE_DM_TOKEN.find(u)?.groupValues?.get(1)?.let { return "https://www.dailymotion.com/video/$it" }
+            Regex("""/video/([a-zA-Z0-9_-]+)""").find(u)?.groupValues?.get(1)?.let { return "https://www.dailymotion.com/video/$it" }
+        }
+        if (u.contains("ok.ru", true) || u.contains("odnoklassniki", true)) {
+            RE_OK_ID.find(u)?.groupValues?.get(1)?.let { return "https://ok.ru/videoembed/$it" }
+        }
+        if (u.contains("playhydrax.com", true)) u = u.replace("playhydrax.com", "abyssplayer.com")
+        if (Regex("""yurn\.online|vidhide[a-z0-9]*\.[a-z]+""", RegexOption.IGNORE_CASE).containsMatchIn(u)) {
+            u = u.replace(Regex("""(yurn\.online|vidhide[a-zA-Z0-9]*\.[a-z]+)"""), "vidhidepro.com")
+        }
+        return u
+    }
+
     suspend fun invoke(raw: String, referer: String, base: String, sub: (SubtitleFile) -> Unit, cb: (ExtractorLink) -> Unit) {
-        // ... (Your existing Router.invoke implementation) ...
+        val u = normalize(raw, base)
+        try {
+            val handled = when {
+                "rumble.com" in u || "rmbl.ws" in u -> { Rumble().getUrl(u, referer, sub, cb); true }
+                "odysee.com" in u -> { Odysee().getUrl(u, referer, sub, cb); true }
+                "mega.nz" in u || "mega.co.nz" in u -> { MegaNz().getUrl(u, referer, sub, cb); true }
+                "ok.ru" in u || "odnoklassniki" in u -> { OkRu().getUrl(u, referer, sub, cb); true }
+                "d.tube" in u -> { Dtube().getUrl(u, referer, sub, cb); true }
+                "dailymotion.com" in u -> { Dailymotion().getUrl(u, referer, sub, cb); true }
+                u.substringBefore('?').endsWith(".mp4", true) -> {
+                    cb(newExtractorLink("Direct", "Direct MP4", u, ExtractorLinkType.VIDEO) {
+                        this.referer = referer; this.quality = Qualities.Unknown.value
+                    })
+                    true
+                }
+                else -> false
+            }
+            if (!handled) loadExtractor(u, referer, sub, cb)
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { DhLog.d("Router") { "failed $u: ${e.message}" } }
     }
 }
+
+// ────────────────────────── Generic WordPress Scraper ──────────────────────────
 
 class GenericWpScraper(private val spec: SiteSpec) : DhScraper {
     override val id = spec.id
@@ -103,7 +149,6 @@ class GenericWpScraper(private val spec: SiteSpec) : DhScraper {
             val p = EpisodeParser.parse(text, numHint, seriesTitle, spec.prefixFix)
             val date = row.selectFirst(".epl-date, .date, .time")?.text()?.trim()
             
-            // ✅ FIXED: Uses top-level newEpisode
             newEpisode(href) {
                 name = p.name ?: p.number?.let { "Episode $it" } ?: "Episode"
                 episode = p.number
@@ -154,7 +199,6 @@ class GenericWpScraper(private val spec: SiteSpec) : DhScraper {
         MacCms.playerUrl(doc.html())?.let { candidates.putIfAbsent(it, "Player") }
         if (candidates.isEmpty()) return false
 
-        // ✅ FIXED: Explicit <Unit> type and trailing Unit to resolve coroutine inference errors
         coroutineScope {
             candidates.map { (url, label) ->
                 async<Unit> {
@@ -171,6 +215,8 @@ class GenericWpScraper(private val spec: SiteSpec) : DhScraper {
         return found.get()
     }
 }
+
+// ────────────────────────── MacCMS Helpers ──────────────────────────
 
 object MacCms {
     private val RE_PLAYER = Regex("""var\s+player_aaaa\s*=\s*(\{.*?\})\s*;""", RegexOption.DOT_MATCHES_ALL)
@@ -196,6 +242,8 @@ object MacCms {
     }
 }
 
+// ────────────────────────── MacCMS Scraper (DonghuaFun) ──────────────────────────
+
 class MacCmsScraper(private val spec: SiteSpec) : DhScraper {
     override val id = spec.id
     override val displayName = spec.displayName
@@ -203,8 +251,27 @@ class MacCmsScraper(private val spec: SiteSpec) : DhScraper {
     private val RE_ID = Regex("""/id/(\d+)\.html""")
 
     override suspend fun findShow(titles: List<String>, year: Int?): List<DhHit> {
-        // ... (Keep your existing MacCmsScraper.findShow logic exactly as it was) ...
-        return emptyList()
+        val out = LinkedHashMap<String, DhHit>()
+        for (cat in listOf("time", "hits")) {
+            for (page in 1..3) {
+                val url = if (page == 1) "${spec.base}/index.php/vod/show/id/20/by/$cat.html"
+                else "${spec.base}/index.php/vod/show/id/20/by/$cat/page/$page.html"
+                val doc = DhHttp.doc(url, spec.base, false) ?: break
+                val links = doc.select("a[href*='/vod/detail/id/']")
+                if (links.isEmpty()) break
+                links.forEach { a ->
+                    val href = fixUrl(a.attr("href"), spec.base)
+                    val title = a.attr("title").ifBlank { a.selectFirst("img")?.attr("alt") ?: a.text() }.trim()
+                    if (title.isNotBlank()) out.putIfAbsent(href, DhHit(href, title))
+                }
+            }
+            if (out.isNotEmpty()) break
+        }
+        val norms = titles.map { TitleMatcher.norm(it) }
+        return out.values.filter { h ->
+            val n = TitleMatcher.norm(h.title)
+            norms.any { it.isNotEmpty() && (n.contains(it) || it.contains(n)) }
+        }
     }
 
     override suspend fun fetchEpisodes(showUrl: String): List<Episode> {
@@ -212,7 +279,7 @@ class MacCmsScraper(private val spec: SiteSpec) : DhScraper {
         val tabs = doc.select(".anthology-tab a")
         val boxes = doc.select(".anthology-list-box")
         
-        // ✅ DYNAMIC FALLBACK: If it's a standard site without MacCMS tabs, handle it normally
+        // Dynamic fallback: If it's a standard site without MacCMS tabs, handle it normally
         if (tabs.isEmpty() || boxes.isEmpty()) {
             return doc.select(".play-list a, .anthology-list a").mapIndexed { index, a ->
                 newEpisode(fixUrl(a.attr("href"), spec.base)) {
@@ -237,7 +304,7 @@ class MacCmsScraper(private val spec: SiteSpec) : DhScraper {
                 val serverData = "$tabName||$url"
                 val existingData = episodeMap[n]
                 
-                // ✅ BUILD STRING BEFORE CREATING EPISODE (No val mutation)
+                // Build string BEFORE creating Episode (No val mutation)
                 episodeMap[n] = if (existingData == null) {
                     serverData
                 } else {
@@ -266,7 +333,6 @@ class MacCmsScraper(private val spec: SiteSpec) : DhScraper {
             listOf(data)
         }
 
-        // ✅ FIXED: Explicit <Unit> type and trailing Unit to resolve coroutine inference errors
         coroutineScope {
             sources.map { src ->
                 async<Unit> {
