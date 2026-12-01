@@ -162,7 +162,7 @@ private fun AlMedia.toSearch(): AnimeSearchResponse =
         return newSearchResponseList(items.map { it.toSearch() }, next)
     }
 
-    override suspend fun load(url: String): LoadResponse {
+      override suspend fun load(url: String): LoadResponse {
         val id = url.removePrefix("al:").toIntOrNull() ?: throw ErrorLoadingException("Bad id: $url")
         val m = AniList.media(id) ?: throw ErrorLoadingException("AniList lookup failed")
 
@@ -194,16 +194,17 @@ private fun AlMedia.toSearch(): AnimeSearchResponse =
 
         DhLog.i("Provider", "${m.display()} -> ${siteId ?: "no source"} (${tagged.size} eps)")
 
-       // In load() - use deprecated 'rating' field instead of Score constructor
-return newAnimeLoadResponse(m.display(), url, if (m.format == "MOVIE") TvType.AnimeMovie else TvType.Anime) {
-    posterUrl = m.cover
-    plot = m.description
-    tags = m.genres
-    year = m.year
-    @Suppress("DEPRECATION")
-    rating = m.score  
-    addEpisodes(DubStatus.Subbed, tagged)
-}
+        return newAnimeLoadResponse(m.display(), url, if (m.format == "MOVIE") TvType.AnimeMovie else TvType.Anime) {
+            posterUrl = m.cover
+            plot = m.description
+            tags = m.genres
+            year = m.year
+            // ✅ FIXED: Suppress both DEPRECATION and DEPRECATION_ERROR to bypass the private Score constructor issue
+            @Suppress("DEPRECATION", "DEPRECATION_ERROR")
+            rating = m.score
+            addEpisodes(DubStatus.Subbed, tagged)
+        }
+    } // ✅ FIXED: This closing brace was missing, which caused loadLinks to become a "local function"
 
     override suspend fun loadLinks(
         data: String,
@@ -219,4 +220,3 @@ return newAnimeLoadResponse(m.display(), url, if (m.format == "MOVIE") TvType.An
         val scraper = DhRegistry.byId(siteId) ?: return false
         return scraper.fetchLinks(payload, subtitleCallback, callback)
     }
-}
