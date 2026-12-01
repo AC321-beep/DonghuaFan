@@ -139,13 +139,14 @@ class DonghuaProvider : MainAPI() {
 
     override val mainPage = mainPageOf(*cats.keys.map { it to it }.toTypedArray())
 
-    private fun AlMedia.toSearch(): AnimeSearchResponse =
-        newAnimeSearchResponse(display(), "al:$id", TvType.Anime) {
-            posterUrl = cover
-            year = this@toSearch.year
-            if (format == "MOVIE") type = TvType.AnimeMovie
-            episodes = this@toSearch.episodes
-        }
+   // In toSearch() - use addSub() instead of direct assignment
+private fun AlMedia.toSearch(): AnimeSearchResponse =
+    newAnimeSearchResponse(display(), "al:$id", TvType.Anime) {
+        posterUrl = cover
+        year = this@toSearch.year
+        if (format == "MOVIE") type = TvType.AnimeMovie
+        addSub(this@toSearch.episodes ?: 0)  
+    }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val c = cats[request.name] ?: cats.getValue("Trending")
@@ -193,15 +194,16 @@ class DonghuaProvider : MainAPI() {
 
         DhLog.i("Provider", "${m.display()} -> ${siteId ?: "no source"} (${tagged.size} eps)")
 
-        return newAnimeLoadResponse(m.display(), url, if (m.format == "MOVIE") TvType.AnimeMovie else TvType.Anime) {
-            posterUrl = m.cover
-            plot = m.description
-            tags = m.genres
-            year = m.year
-            score = m.score?.let { Score(it) }
-            addEpisodes(DubStatus.Subbed, tagged)
-        }
-    }
+       // In load() - use deprecated 'rating' field instead of Score constructor
+return newAnimeLoadResponse(m.display(), url, if (m.format == "MOVIE") TvType.AnimeMovie else TvType.Anime) {
+    posterUrl = m.cover
+    plot = m.description
+    tags = m.genres
+    year = m.year
+    @Suppress("DEPRECATION")
+    rating = m.score  
+    addEpisodes(DubStatus.Subbed, tagged)
+}
 
     override suspend fun loadLinks(
         data: String,
