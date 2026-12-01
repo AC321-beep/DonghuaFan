@@ -19,7 +19,7 @@ import java.util.concurrent.ConcurrentHashMap
 // ────────────────────────────── Logger ──────────────────────────────
 object DhLog {
     @Volatile var verbose: Boolean = false
-    private const val TAG = "DonghuaAggregator"
+    private const val TAG = "Donghua"
     fun init(ctx: Context) {
         verbose = ctx.getSharedPreferences("donghua_settings", Context.MODE_PRIVATE).getBoolean("verbose", false)
     }
@@ -27,7 +27,8 @@ object DhLog {
         verbose = on
         ctx.getSharedPreferences("donghua_settings", Context.MODE_PRIVATE).edit().putBoolean("verbose", on).apply()
     }
-    inline fun d(tag: String, msg: () -> String) { if (verbose) Log.d("$TAG/$tag", msg()) }
+    // ✅ FIXED: Removed 'inline' to prevent public-API visibility errors
+    fun d(tag: String, msg: () -> String) { if (verbose) Log.d("$TAG/$tag", msg()) }
     fun i(tag: String, msg: String) { Log.i("$TAG/$tag", msg) }
     fun e(tag: String, msg: String, t: Throwable? = null) { if (t != null) Log.e("$TAG/$tag", msg, t) else Log.e("$TAG/$tag", msg) }
 }
@@ -39,6 +40,34 @@ fun fixUrl(url: String, base: String): String {
     return base.trimEnd('/') + "/" + url.trimStart('/')
 }
 fun fixUrlNull(url: String?, base: String): String? = url?.let { fixUrl(it, base) }
+
+// ────────────────────────────── Episode Builder (Replaces deprecated constructor) ──────────────────────────────
+class EpisodeBuilder {
+    var name: String? = null
+    var season: Int? = null
+    var episode: Int? = null
+    var posterUrl: String? = null
+    var score: Score? = null
+    var description: String? = null
+    var date: Long? = null
+    var runTime: Int? = null
+}
+
+@Suppress("DEPRECATION", "DEPRECATION_ERROR")
+fun newEpisode(data: String, initializer: EpisodeBuilder.() -> Unit = {}): Episode {
+    val builder = EpisodeBuilder().apply(initializer)
+    return Episode(
+        data = data,
+        name = builder.name,
+        season = builder.season,
+        episode = builder.episode,
+        posterUrl = builder.posterUrl,
+        score = builder.score,
+        description = builder.description,
+        date = builder.date,
+        runTime = builder.runTime
+    )
+}
 
 // ────────────────────────────── Prefs ──────────────────────────────
 object DhPrefs {
@@ -143,21 +172,19 @@ object EpisodeParser {
 fun LoadResponse?.anyEpisodes(): List<Episode> = when (this) {
     is AnimeLoadResponse -> episodes.values.flatten().distinctBy { it.data }
     is TvSeriesLoadResponse -> episodes.distinctBy { it.data }
-    is MovieLoadResponse -> listOf(Episode(dataUrl, name = "Movie", episode = 1))
+    is MovieLoadResponse -> listOf(newEpisode(dataUrl) { name = "Movie"; episode = 1 })
     else -> emptyList()
 }
 
 // ────────────────────────────── Registry ──────────────────────────────
 data class DhHit(val url: String, val title: String, val year: Int? = null)
 data class DhSource(val siteId: String, val url: String, val title: String, val score: Float)
-
 interface DhScraper {
     val id: String; val displayName: String; val priority: Int
     suspend fun findShow(titles: List<String>, year: Int?): List<DhHit>
     suspend fun fetchEpisodes(showUrl: String): List<Episode>
     suspend fun fetchLinks(data: String, sub: (SubtitleFile) -> Unit, cb: (ExtractorLink) -> Unit): Boolean
 }
-
 object DhRegistry {
     private const val TIMEOUT = 12_000L; private const val PARALLEL = 4; private const val STRIKES = 3; private const val COOLDOWN = 5 * 60_000L
     private val sites = mutableListOf<DhScraper>(); private val fails = ConcurrentHashMap<String, Int>(); private val blocked = ConcurrentHashMap<String, Long>()
