@@ -1,5 +1,6 @@
 package com.donghuaaggregator
 
+import android.util.Log
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
 import kotlinx.coroutines.withTimeoutOrNull
@@ -58,7 +59,7 @@ object AniList {
                 val text = response.text
                 DhLog.d("AniList") { "Response Code: ${response.code} | Body: ${text.take(300)}" }
                 
-                // Check if we got a CF challenge instead of JSON
+                // Cloudflare bypass logic restored 
                 if (response.code in listOf(403, 503) || 
                     text.contains("just a moment", ignoreCase = true) ||
                     text.contains("checking your browser", ignoreCase = true) ||
@@ -66,7 +67,6 @@ object AniList {
                     
                     DhLog.e("AniList", "Cloudflare challenge detected for AniList API")
                     
-                    // Try to solve CF challenge
                     if (DhCf.solve(ENDPOINT)) {
                         DhLog.d("AniList") { "CF solve successful, retrying request" }
                         val retryResponse = app.post(
@@ -122,7 +122,7 @@ object AniList {
             query(${'$'}page:Int,${'$'}sort:[MediaSort],${'$'}format:MediaFormat,${'$'}status:MediaStatus){
               Page(page:${'$'}page,perPage:24){
                 pageInfo{ hasNextPage }
-                media(countryOfOrigin:CN,type:ANIME,sort:${'$'}sort,format:${'$'}format,status:${'$'}status,isAdult:false){ $FIELDS }
+                media(countryOfOrigin:"CN",type:ANIME,sort:${'$'}sort,format:${'$'}format,status:${'$'}status,isAdult:false){ $FIELDS }
               }
             }
         """.trimIndent()
@@ -131,7 +131,6 @@ object AniList {
         val pg = root.optJSONObject("data")?.optJSONObject("Page") ?: return emptyList<AlMedia>() to false
         val arr = pg.optJSONArray("media") ?: return emptyList<AlMedia>() to false
         val list = (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(::parse) }
-        DhLog.d("AniList") { "page() returned ${list.size} items" }
         return list to (pg.optJSONObject("pageInfo")?.optBoolean("hasNextPage") ?: false)
     }
 
@@ -140,16 +139,15 @@ object AniList {
             query(${'$'}page:Int,${'$'}s:String){
               Page(page:${'$'}page,perPage:24){
                 pageInfo{ hasNextPage }
-                media(search:${'$'}s,countryOfOrigin:CN,type:ANIME,isAdult:false,sort:[SEARCH_MATCH]){ $FIELDS }
+                media(search:${'$'}s,countryOfOrigin:"CN",type:ANIME,isAdult:false,sort:[SEARCH_MATCH]){ $FIELDS }
               }
             }
         """.trimIndent()
         val root = post(q, mapOf("page" to pageNum, "s" to query)) ?: return emptyList<AlMedia>() to false
         val pg = root.optJSONObject("data")?.optJSONObject("Page") ?: return emptyList<AlMedia>() to false
         val arr = pg.optJSONArray("media") ?: return emptyList<AlMedia>() to false
-        val list = (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(::parse) }
-        DhLog.d("AniList") { "search() returned ${list.size} items for query: $query" }
-        return list to (pg.optJSONObject("pageInfo")?.optBoolean("hasNextPage") ?: false)
+        return (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(::parse) } to
+            (pg.optJSONObject("pageInfo")?.optBoolean("hasNextPage") ?: false)
     }
 
     suspend fun media(id: Int): AlMedia? {
@@ -190,10 +188,9 @@ class DonghuaProvider : MainAPI() {
         }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        DhLog.d("Provider") { "getMainPage() called for: ${request.name} (page $page)" }
         val c = cats[request.name] ?: cats.getValue("Trending")
         val (items, next) = AniList.page(c.sort, c.format, c.status, page)
-        DhLog.d("Provider") { "getMainPage() returning ${items.size} items" }
+        Log.i("DonghuaAggregator/Provider", "getMainPage '${request.name}' p$page ->${items.size} items")
         return newHomePageResponse(
             HomePageList(request.name, items.map { it.toSearch() }, false),
             hasNext = next
@@ -201,14 +198,11 @@ class DonghuaProvider : MainAPI() {
     }
 
     override suspend fun search(query: String, page: Int): SearchResponseList {
-        DhLog.d("Provider") { "search() called for: $query (page $page)" }
         val (items, next) = AniList.search(query, page)
-        DhLog.d("Provider") { "search() returning ${items.size} items" }
         return newSearchResponseList(items.map { it.toSearch() }, next)
     }
 
     override suspend fun load(url: String): LoadResponse {
-        DhLog.d("Provider") { "load() called for: $url" }
         val id = url.removePrefix("al:").toIntOrNull() ?: throw ErrorLoadingException("Bad id: $url")
         val m = AniList.media(id) ?: throw ErrorLoadingException("AniList lookup failed")
 
@@ -216,17 +210,14 @@ class DonghuaProvider : MainAPI() {
         var eps = if (src != null) DhRegistry.episodes(src, id) else emptyList()
 
         if (eps.isEmpty() && !DhPrefs.isMissing(id)) {
-            DhLog.d("Provider") { "Resolving episodes for: ${m.display()}" }
             val resolved = DhRegistry.resolve(m.allTitles(), m.year)
             if (resolved != null) {
                 DhPrefs.putMapping(id, resolved)
                 DhPrefs.clearMissing(id)
                 src = resolved
                 eps = DhRegistry.episodes(resolved, id)
-                DhLog.d("Provider") { "Resolved to ${resolved.siteId} with ${eps.size} episodes" }
             } else {
                 DhPrefs.markMissing(id)
-                DhLog.d("Provider") { "No source found for: ${m.display()}" }
             }
         }
 
@@ -260,7 +251,6 @@ class DonghuaProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
-        DhLog.d("Provider") { "loadLinks() called for: $data" }
         if (!data.startsWith("dh::")) return false
         val rest = data.removePrefix("dh::")
         val siteId = rest.substringBefore("::")
