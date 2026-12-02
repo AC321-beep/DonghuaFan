@@ -262,18 +262,40 @@ class DonghuaProvider : MainAPI() {
         }
     }
 
-    override suspend fun loadLinks(
+   override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
-        if (!data.startsWith("dh::")) return false
+        DhLog.e("Provider", ">>> loadLinks TRIGGERED | Raw data string: '$data'")
+        
+        if (!data.startsWith("dh::")) {
+            DhLog.e("Provider", ">>> loadLinks FAILED | Data does not start with 'dh::'")
+            return false
+        }
+        
         val rest = data.removePrefix("dh::")
         val siteId = rest.substringBefore("::")
         val payload = rest.substringAfter("::", "")
-        if (payload.isBlank()) return false
-        val scraper = DhRegistry.byId(siteId) ?: return false
-        return scraper.fetchLinks(payload, subtitleCallback, callback)
+        
+        DhLog.e("Provider", ">>> loadLinks PARSED | siteId: '$siteId' | payload: '$payload'")
+        
+        if (payload.isBlank()) {
+            DhLog.e("Provider", ">>> loadLinks FAILED | Payload is blank")
+            return false
+        }
+        
+        val scraper = DhRegistry.byId(siteId) 
+        if (scraper == null) {
+            DhLog.e("Provider", ">>> loadLinks FAILED | No scraper found for siteId: '$siteId'")
+            return false
+        }
+        
+        DhLog.e("Provider", ">>> loadLinks DISPATCHING | Handing payload to scraper: ${scraper.displayName}")
+        val result = scraper.fetchLinks(payload, subtitleCallback, callback)
+        DhLog.e("Provider", ">>> loadLinks RESULT | Scraper returned: $result")
+        
+        return result
     }
 }
