@@ -41,7 +41,7 @@ object AniList {
         format
     """
 
-    private suspend fun post(query: String, vars: Map<String, Any?>): JSONObject? {
+    private suspend fun post(query: String, vars: Map<String, Any>): JSONObject? {
         DhLog.d("AniList") { "POSTing to $ENDPOINT with vars: $vars" }
         
         return withTimeoutOrNull(15_000L) {
@@ -59,7 +59,6 @@ object AniList {
                 val text = response.text
                 DhLog.d("AniList") { "Response Code: ${response.code} | Body: ${text.take(300)}" }
                 
-                // Cloudflare bypass logic restored 
                 if (response.code in listOf(403, 503) || 
                     text.contains("just a moment", ignoreCase = true) ||
                     text.contains("checking your browser", ignoreCase = true) ||
@@ -119,14 +118,23 @@ object AniList {
 
     suspend fun page(sort: String, format: String?, status: String?, pageNum: Int): Pair<List<AlMedia>, Boolean> {
         val q = """
-            query(${'$'}page:Int,${'$'}sort:[MediaSort],${'$'}format:MediaFormat,${'$'}status:MediaStatus){
-              Page(page:${'$'}page,perPage:24){
-                pageInfo{ hasNextPage }
-                media(countryOfOrigin:"CN",type:ANIME,sort:${'$'}sort,format:${'$'}format,status:${'$'}status,isAdult:false){ $FIELDS }
+            query(${'$'}page:Int, ${'$'}sort:[MediaSort], ${'$'}format:MediaFormat, ${'$'}status:MediaStatus, ${'$'}country:CountryCode) {
+              Page(page:${'$'}page, perPage:24) {
+                pageInfo { hasNextPage }
+                media(countryOfOrigin:${'$'}country, type:ANIME, sort:${'$'}sort, format:${'$'}format, status:${'$'}status, isAdult:false) { $FIELDS }
               }
             }
         """.trimIndent()
-        val vars = mapOf("page" to pageNum, "sort" to listOf(sort), "format" to format, "status" to status)
+        
+        // Prevent explicit nulls from being serialized into the JSON variables payload
+        val vars = mutableMapOf<String, Any>(
+            "page" to pageNum,
+            "sort" to listOf(sort),
+            "country" to "CN"
+        )
+        format?.let { vars["format"] = it }
+        status?.let { vars["status"] = it }
+
         val root = post(q, vars) ?: return emptyList<AlMedia>() to false
         val pg = root.optJSONObject("data")?.optJSONObject("Page") ?: return emptyList<AlMedia>() to false
         val arr = pg.optJSONArray("media") ?: return emptyList<AlMedia>() to false
@@ -136,14 +144,21 @@ object AniList {
 
     suspend fun search(query: String, pageNum: Int): Pair<List<AlMedia>, Boolean> {
         val q = """
-            query(${'$'}page:Int,${'$'}s:String){
-              Page(page:${'$'}page,perPage:24){
-                pageInfo{ hasNextPage }
-                media(search:${'$'}s,countryOfOrigin:"CN",type:ANIME,isAdult:false,sort:[SEARCH_MATCH]){ $FIELDS }
+            query(${'$'}page:Int, ${'$'}s:String, ${'$'}country:CountryCode) {
+              Page(page:${'$'}page, perPage:24) {
+                pageInfo { hasNextPage }
+                media(search:${'$'}s, countryOfOrigin:${'$'}country, type:ANIME, isAdult:false, sort:[SEARCH_MATCH]) { $FIELDS }
               }
             }
         """.trimIndent()
-        val root = post(q, mapOf("page" to pageNum, "s" to query)) ?: return emptyList<AlMedia>() to false
+        
+        val vars = mapOf(
+            "page" to pageNum,
+            "s" to query,
+            "country" to "CN"
+        )
+        
+        val root = post(q, vars) ?: return emptyList<AlMedia>() to false
         val pg = root.optJSONObject("data")?.optJSONObject("Page") ?: return emptyList<AlMedia>() to false
         val arr = pg.optJSONArray("media") ?: return emptyList<AlMedia>() to false
         return (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(::parse) } to
@@ -190,7 +205,7 @@ class DonghuaProvider : MainAPI() {
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val c = cats[request.name] ?: cats.getValue("Trending")
         val (items, next) = AniList.page(c.sort, c.format, c.status, page)
-        Log.i("DonghuaAggregator/Provider", "getMainPage '${request.name}' p$page ->${items.size} items")
+        Log.i("DonghuaAggregator/Provider", "getMainPage '${request.name}' p$page -> ${items.size} items")
         return newHomePageResponse(
             HomePageList(request.name, items.map { it.toSearch() }, false),
             hasNext = next
