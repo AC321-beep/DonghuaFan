@@ -20,29 +20,33 @@ import java.util.concurrent.ConcurrentHashMap
 object DhLog {
     @Volatile var verbose: Boolean = false
     private const val PREFS = "donghua_settings"
-    private const val KEY_VERBOSE = "verbose_logging"  // ✅ Consistent key
+    private const val KEY_VERBOSE = "verbose_logging"
     private const val TAG = "DonghuaAggregator"
 
     fun init(ctx: Context) {
         verbose = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_VERBOSE, false)
-        Log.i(TAG, "DhLog initialized, verbose=$verbose")  // ✅ Always visible on startup
+        // Aggressive start log
+        Log.e(TAG, "[DH_DEBUG] DhLog Initialized. Verbose Logging is: $verbose")
     }
 
     fun setVerbose(ctx: Context, on: Boolean) {
         verbose = on
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_VERBOSE, on).apply()
-        Log.i(TAG, "verbose set to $on")  // ✅ Always visible
+        Log.e(TAG, "[DH_DEBUG] Verbose Logging toggled to: $on")
     }
 
-    // Debug — only when verbose is ON
-    fun d(tag: String, msg: () -> String) { if (verbose) Log.d("$TAG/$tag", msg()) }
+    // Force ALL debug and info logs as Log.e so they bypass Cloudstream's log suppression
+    fun d(tag: String, msg: () -> String) { 
+        if (verbose) Log.e("$TAG/$tag", "[DH_DEBUG] ${msg()}") 
+    }
+    
+    fun i(tag: String, msg: String) { 
+        Log.e("$TAG/$tag", "[DH_INFO] $msg") 
+    }
 
-    // Info — always visible
-    fun i(tag: String, msg: String) { Log.i("$TAG/$tag", msg) }
-
-    // Error — ALWAYS visible (even if verbose is OFF)
     fun e(tag: String, msg: String, t: Throwable? = null) {
-        if (t != null) Log.e("$TAG/$tag", msg, t) else Log.e("$TAG/$tag", msg)
+        if (t != null) Log.e("$TAG/$tag", "[DH_ERROR] $msg", t) 
+        else Log.e("$TAG/$tag", "[DH_ERROR] $msg")
     }
 }
 
