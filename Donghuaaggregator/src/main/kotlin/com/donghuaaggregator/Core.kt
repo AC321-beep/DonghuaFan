@@ -17,41 +17,32 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 // ────────────────────────────── Logger ──────────────────────────────
-// In Core.kt
-
 object DhLog {
     @Volatile var verbose: Boolean = false
+    private const val PREFS = "donghua_settings"
+    private const val KEY_VERBOSE = "verbose_logging"  // ✅ Consistent key
     private const val TAG = "DonghuaAggregator"
-    
+
     fun init(ctx: Context) {
-        try {
-            verbose = ctx.getSharedPreferences("donghua_settings", Context.MODE_PRIVATE).getBoolean("verbose", false)
-            // Force a log on startup to prove the logger is alive
-            Log.i(TAG, "Logger initialized. Verbose mode: $verbose")
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to initialize logger", e)
-        }
+        verbose = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_VERBOSE, false)
+        Log.i(TAG, "DhLog initialized, verbose=$verbose")  // ✅ Always visible on startup
     }
 
     fun setVerbose(ctx: Context, on: Boolean) {
         verbose = on
-        ctx.getSharedPreferences("donghua_settings", Context.MODE_PRIVATE).edit().putBoolean("verbose", on).apply()
-        Log.i(TAG, "Verbose logging set to: $on")
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_VERBOSE, on).apply()
+        Log.i(TAG, "verbose set to $on")  // ✅ Always visible
     }
 
-    // 'd' is for debug (only shows if verbose is ON)
-    fun d(tag: String, msg: () -> String) { 
-        if (verbose) Log.d("$TAG/$tag", msg()) 
-    }
+    // Debug — only when verbose is ON
+    fun d(tag: String, msg: () -> String) { if (verbose) Log.d("$TAG/$tag", msg()) }
 
-    // 'i' is for info (always shows)
-    fun i(tag: String, msg: String) { 
-        Log.i("$TAG/$tag", msg) 
-    }
+    // Info — always visible
+    fun i(tag: String, msg: String) { Log.i("$TAG/$tag", msg) }
 
-    // 'e' is for error (always shows, even if verbose is OFF)
-    fun e(tag: String, msg: String, t: Throwable? = null) { 
-        if (t != null) Log.e("$TAG/$tag", msg, t) else Log.e("$TAG/$tag", msg) 
+    // Error — ALWAYS visible (even if verbose is OFF)
+    fun e(tag: String, msg: String, t: Throwable? = null) {
+        if (t != null) Log.e("$TAG/$tag", msg, t) else Log.e("$TAG/$tag", msg)
     }
 }
 
@@ -63,7 +54,7 @@ fun fixUrl(url: String, base: String): String {
 }
 fun fixUrlNull(url: String?, base: String): String? = url?.let { fixUrl(it, base) }
 
-// ────────────────────────────── Episode Builder (Replaces deprecated constructor) ──────────────────────────────
+// ────────────────────────────── Episode Builder ──────────────────────────────
 class EpisodeBuilder {
     var name: String? = null
     var season: Int? = null
@@ -77,17 +68,11 @@ class EpisodeBuilder {
 
 @Suppress("DEPRECATION", "DEPRECATION_ERROR")
 fun newEpisode(data: String, initializer: EpisodeBuilder.() -> Unit = {}): Episode {
-    val builder = EpisodeBuilder().apply(initializer)
+    val b = EpisodeBuilder().apply(initializer)
     return Episode(
-        data = data,
-        name = builder.name,
-        season = builder.season,
-        episode = builder.episode,
-        posterUrl = builder.posterUrl,
-        score = builder.score,
-        description = builder.description,
-        date = builder.date,
-        runTime = builder.runTime
+        data = data, name = b.name, season = b.season, episode = b.episode,
+        posterUrl = b.posterUrl, score = b.score, description = b.description,
+        date = b.date, runTime = b.runTime
     )
 }
 
@@ -222,7 +207,7 @@ object DhRegistry {
         val scored = coroutineScope {
             live.map { s -> async { sem.withPermit { try { val hits = withTimeoutOrNull(TIMEOUT) { s.findShow(titles, year) }; if (hits == null) { fail(s.id); return@withPermit emptyList() }; ok(s.id); hits.mapNotNull { h -> val sc = TitleMatcher.score(titles, h.title, year, h.year); if (sc >= TitleMatcher.THRESHOLD) DhSource(s.id, h.url, h.title, sc) else null } } catch (e: CancellationException) { throw e } catch (e: Exception) { fail(s.id); emptyList() } } } }.awaitAll().flatten()
         }
-        DhLog.d("Registry") { "resolve '${titles.firstOrNull()}' -> ${scored.size} candidate(s)" }
+        DhLog.d("Registry") { "resolve '${titles.firstOrNull()}' ->${scored.size} candidate(s)" }
         return scored.maxWithOrNull(compareBy<DhSource> { it.score }.thenByDescending { byId(it.siteId)?.priority ?: 100 })
     }
     suspend fun episodes(src: DhSource, anilistId: Int): List<Episode> {
