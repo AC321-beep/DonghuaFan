@@ -218,7 +218,9 @@ class DonghuaProvider : MainAPI() {
     }
 
     override suspend fun load(url: String): LoadResponse {
-        val id = url.removePrefix("al:").toIntOrNull() ?: throw ErrorLoadingException("Bad id: $url")
+    // Extracts the digits following "al:" from anywhere in the URL string
+    val id = url.substringAfter("al:").toIntOrNull() ?: throw ErrorLoadingException("Bad id: $url")
+    // ...
         val m = AniList.media(id) ?: throw ErrorLoadingException("AniList lookup failed")
 
         var src = DhPrefs.getMapping(id)
