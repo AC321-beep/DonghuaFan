@@ -419,6 +419,8 @@ internal fun Element.iframeSrc(): String? = listOf(attr("data-lazy-src"), attr("
 
 // ────────────────────────── Router (URL normalization + extractor dispatch) ──────────────────────────
 
+// ────────────────────────── Router (URL normalization + extractor dispatch) ──────────────────────────
+
 object Router {
     private val RE_DM_TOKEN = Regex("""[?&]video=([a-zA-Z0-9_-]+)""")
     private val RE_OK_ID = Regex("""/video(?:embed)?/(\d+)""")
@@ -446,6 +448,8 @@ object Router {
 
     suspend fun invoke(raw: String, referer: String, base: String, sub: (SubtitleFile) -> Unit, cb: (ExtractorLink) -> Unit) {
         val u = normalize(raw, base)
+        DhLog.e("Router", ">>> Router INVOKED | Normalized URL: '$u' | Base: '$base'")
+        
         try {
             val handled = when {
                 "rumble.com" in u || "rmbl.ws" in u -> { Rumble().getUrl(u, referer, sub, cb); true }
@@ -455,6 +459,7 @@ object Router {
                 "d.tube" in u -> { Dtube().getUrl(u, referer, sub, cb); true }
                 "dailymotion.com" in u -> { Dailymotion().getUrl(u, referer, sub, cb); true }
                 u.substringBefore('?').endsWith(".mp4", true) -> {
+                    DhLog.e("Router", ">>> Direct MP4 found: $u")
                     cb(newExtractorLink("Direct", "Direct MP4", u, ExtractorLinkType.VIDEO) {
                         this.referer = referer; this.quality = Qualities.Unknown.value
                     })
@@ -462,9 +467,15 @@ object Router {
                 }
                 else -> false
             }
-            if (!handled) loadExtractor(u, referer, sub, cb)
+            
+            if (!handled) {
+                DhLog.e("Router", ">>> No native extractor matched. Passing to Cloudstream loadExtractor() for: $u")
+                loadExtractor(u, referer, sub, cb)
+            } else {
+                DhLog.e("Router", ">>> Handled natively by custom extractor for: $u")
+            }
         } catch (e: CancellationException) { throw e }
-        catch (e: Exception) { DhLog.d("Router") { "failed $u: ${e.message}" } }
+        catch (e: Exception) { DhLog.e("Router", ">>> Router CRASHED processing: $u", e) }
     }
 }
 
@@ -530,12 +541,24 @@ class GenericWpScraper(private val spec: SiteSpec) : DhScraper {
     }
 
     override suspend fun fetchLinks(data: String, sub: (SubtitleFile) -> Unit, cb: (ExtractorLink) -> Unit): Boolean {
-        val doc = DhHttp.doc(data, spec.base, spec.cf) ?: return false
+        DhLog.e("Scraper", ">>> fetchLinks STARTED for data: $data")
+        val doc = DhHttp.doc(data, spec.base, spec.cf) 
+        if (doc == null) {
+            DhLog.e("Scraper", ">>> fetchLinks FAILED | DhHttp.doc returned null for: $data")
+            return false
+        }
+        
         val found = AtomicBoolean(false)
         val seenUrls = ConcurrentHashMap.newKeySet<String>()
         val seenStreams = ConcurrentHashMap.newKeySet<String>()
         val sem = Semaphore(4)
-        val tracked: (ExtractorLink) -> Unit = { if (seenStreams.add(it.url)) { found.set(true); cb(it) } }
+        val tracked: (ExtractorLink) -> Unit = { 
+            if (seenStreams.add(it.url)) { 
+                found.set(true)
+                DhLog.e("Scraper", ">>> fetchLinks SUCCESS | Emitted link: ${it.name} | URL: ${it.url}")
+                cb(it) 
+            } 
+        }
         val candidates = LinkedHashMap<String, String>()
 
         doc.select(servers).forEach { s ->
@@ -564,7 +587,13 @@ class GenericWpScraper(private val spec: SiteSpec) : DhScraper {
             }
 
         MacCms.playerUrl(doc.html())?.let { candidates.putIfAbsent(it, "Player") }
-        if (candidates.isEmpty()) return false
+        
+        if (candidates.isEmpty()) {
+            DhLog.e("Scraper", ">>> fetchLinks FAILED | No candidates extracted from DOM")
+            return false
+        } else {
+            DhLog.e("Scraper", ">>> fetchLinks CANDIDATES FOUND | Count: ${candidates.size} | Candidates: ${candidates.keys}")
+        }
 
         coroutineScope {
             candidates.map { (url, label) ->
@@ -573,12 +602,16 @@ class GenericWpScraper(private val spec: SiteSpec) : DhScraper {
                         val norm = Router.normalize(url, spec.base)
                         val key = norm.substringBefore('?') + (Regex("""[?&](?:v|id|vid|video)=[^&]+""").find(norm)?.value ?: "")
                         if (!seenUrls.add(key)) return@withPermit
+                        
+                        DhLog.e("Scraper", ">>> fetchLinks ROUTING | Candidate: $label | URL: $norm")
                         withTimeoutOrNull(20_000L) { Router.invoke(norm, data, spec.base, sub, tracked) }
                         Unit
                     }
                 }
             }.awaitAll()
         }
+        
+        DhLog.e("Scraper", ">>> fetchLinks FINISHED | Final result found link: ${found.get()}")
         return found.get()
     }
 }
