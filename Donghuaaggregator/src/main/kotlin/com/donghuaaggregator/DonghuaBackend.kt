@@ -361,18 +361,26 @@ class GenericStreamScan : ExtractorApi() {
                 callback(newExtractorLink(name, name, c, INFER_TYPE) { this.referer = referer ?: url; this.quality = Qualities.Unknown.value })
             }
         }
-        if (!emitted) DhLog.d("EmbedScan") { "no streams found on $url" }
+        if (!emitted) DhLog.e("EmbedScan", ">>> no streams found on $url")
     }
 }
 
+// BUG FIX: Added headers to stop ExoPlayer Error 2004 / HTTP 403 on Dailymotion streams
 class DailymotionCustom : ExtractorApi() {
     override val name = "Dailymotion"; override val mainUrl = "https://www.dailymotion.com"; override val requiresReferer = false
     override suspend fun getUrl(url: String, referer: String?, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit) {
         val id = url.substringAfterLast("/").substringBefore("?").takeIf { it.isNotBlank() } ?: return
         runCatching {
-            val body = app.get("$mainUrl/player/metadata/video/$id", headers = mapOf("Referer" to "$mainUrl/")).text
-            val m3u8 = Regex(""""type"\s*:\s*"application\\?/x-mpegURL"[^}]+"url"\s*:\s*"([^"]+)"""").find(body)?.groupValues?.get(1)?.replace("\\/", "/") ?: Regex(""""url"\s*:\s*"([^"]+\.m3u8[^"]*)"""").find(body)?.groupValues?.get(1)?.replace("\\/", "/")
-            if (!m3u8.isNullOrBlank()) M3u8Helper.generateM3u8(name, m3u8, "$mainUrl/").forEach(callback)
+            val headers = mapOf("Referer" to "$mainUrl/", "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+            val body = app.get("$mainUrl/player/metadata/video/$id", headers = headers).text
+            val m3u8 = Regex(""""type"\s*:\s*"application\\?/x-mpegURL"[^}]+"url"\s*:\s*"([^"]+)"""").find(body)?.groupValues?.get(1)?.replace("\\/", "/") 
+                ?: Regex(""""url"\s*:\s*"([^"]+\.m3u8[^"]*)"""").find(body)?.groupValues?.get(1)?.replace("\\/", "/")
+            if (!m3u8.isNullOrBlank()) {
+                DhLog.e("Dailymotion", ">>> Found m3u8: $m3u8")
+                M3u8Helper.generateM3u8(name, m3u8, "$mainUrl/", headers = headers).forEach(callback)
+            } else {
+                DhLog.e("Dailymotion", ">>> Failed to find m3u8 in metadata for id: $id")
+            }
         }
     }
 }
@@ -449,14 +457,48 @@ object Router {
         DhLog.e("Router", ">>> Router INVOKED | Normalized URL: '$u' | Base: '$base'")
         
         try {
-            // Natively pass to Cloudstream extractors instead of hardcoding instances
-            DhLog.e("Router", ">>> Passing to Cloudstream loadExtractor() for native delegation: $u")
-            loadExtractor(u, referer, sub, cb)
-        } catch (e: CancellationException) { 
-            throw e 
-        } catch (e: Exception) { 
-            DhLog.e("Router", ">>> Router CRASHED processing: $u", e) 
-        }
+            // BUG FIX: Restored manual mapping for your custom extractors. 
+            // Cloudstream ignores them if they don't have matching mainUrls.
+            val handled = when {
+                "rumble" in u || "rmbl" in u -> { Rumble().getUrl(u, referer, sub, cb); true }
+                "odysee" in u -> { Odysee().getUrl(u, referer, sub, cb); true }
+                "mega" in u -> { MegaNz().getUrl(u, referer, sub, cb); true }
+                "ok.ru" in u || "odnoklassniki" in u -> { OkRu().getUrl(u, referer, sub, cb); true }
+                "d.tube" in u -> { Dtube().getUrl(u, referer, sub, cb); true }
+                "dailymotion" in u || "dai.ly" in u -> { DailymotionCustom().getUrl(u, referer, sub, cb); true }
+                u.substringBefore('?').endsWith(".mp4", true) -> {
+                    DhLog.e("Router", ">>> Direct MP4 found: $u")
+                    cb(newExtractorLink("Direct", "Direct MP4", u, ExtractorLinkType.VIDEO) {
+                        this.referer = referer; this.quality = Qualities.Unknown.value
+                    })
+                    true
+                }
+                else -> false
+            }
+            
+            if (!handled) {
+                DhLog.e("Router", ">>> No custom extractor matched. Passing to native loadExtractor() for: $u")
+                
+                // Track if Cloudstream's native extractors actually find anything
+                var linkFound = false
+                val trackingCb = { link: ExtractorLink ->
+                    linkFound = true
+                    DhLog.e("Router", ">>> Link extracted successfully: ${link.url}")
+                    cb(link)
+                }
+                
+                loadExtractor(u, referer, sub, trackingCb)
+                
+                // If Cloudstream fails, unleash the GenericStreamScan fallback
+                if (!linkFound) {
+                    DhLog.e("Router", ">>> Native loadExtractor failed. Firing GenericStreamScan fallback on: $u")
+                    GenericStreamScan().getUrl(u, referer, sub, trackingCb)
+                }
+            } else {
+                DhLog.e("Router", ">>> Handled natively by custom extractor block for: $u")
+            }
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { DhLog.e("Router", ">>> Router CRASHED processing: $u", e) }
     }
 }
 
@@ -569,6 +611,30 @@ class GenericWpScraper(private val spec: SiteSpec) : DhScraper {
 
         MacCms.playerUrl(doc.html())?.let { candidates.putIfAbsent(it, "Player") }
         
+        // BUG FIX: LuciferDonghua hides iframes inside Base64 and Hex decoded JavaScript.
+        if (candidates.isEmpty()) {
+            DhLog.e("Scraper", ">>> No candidates from standard DOM. Scanning raw HTML for hidden Base64/Hex iframes...")
+            val html = doc.html()
+            
+            Regex("""(?:atob|base64decode)\s*\(\s*['"]([^'"]+)['"]\s*\)""").findAll(html).forEach { match ->
+                runCatching {
+                    val decoded = decodeB64(match.groupValues[1])
+                    if (decoded.contains("iframe")) Jsoup.parse(decoded).select("iframe").forEach { f ->
+                        f.iframeSrc()?.let { candidates.putIfAbsent(it, "Decoded B64") }
+                    }
+                }
+            }
+            
+            Regex("""unescape\s*\(\s*['"]((?:%[0-9a-fA-F]{2})+)['"]\s*\)""").findAll(html).forEach { match ->
+                runCatching {
+                    val decoded = java.net.URLDecoder.decode(match.groupValues[1], "UTF-8")
+                    if (decoded.contains("iframe")) Jsoup.parse(decoded).select("iframe").forEach { f ->
+                        f.iframeSrc()?.let { candidates.putIfAbsent(it, "Decoded Hex") }
+                    }
+                }
+            }
+        }
+
         if (candidates.isEmpty()) {
             DhLog.e("Scraper", ">>> fetchLinks FAILED | No candidates extracted from DOM")
             return false
@@ -700,10 +766,17 @@ class MacCmsScraper(private val spec: SiteSpec) : DhScraper {
     }
 
     override suspend fun fetchLinks(data: String, sub: (SubtitleFile) -> Unit, cb: (ExtractorLink) -> Unit): Boolean {
+        DhLog.e("Scraper", ">>> fetchLinks STARTED for data: $data")
         val found = AtomicBoolean(false)
         val seen = ConcurrentHashMap.newKeySet<String>()
         val sem = Semaphore(4)
-        val tracked: (ExtractorLink) -> Unit = { if (seen.add(it.url)) { found.set(true); cb(it) } }
+        val tracked: (ExtractorLink) -> Unit = { 
+            if (seen.add(it.url)) { 
+                found.set(true)
+                DhLog.e("Scraper", ">>> fetchLinks SUCCESS | Emitted link: ${it.name} | URL: ${it.url}")
+                cb(it) 
+            } 
+        }
 
         val sources = if (data.contains(",,") && data.contains("||")) {
             data.split(",,")
@@ -722,12 +795,16 @@ class MacCmsScraper(private val spec: SiteSpec) : DhScraper {
                         val html = DhHttp.text(pageUrl, spec.base, false) ?: return@withPermit
                         MacCms.subtitle(html)?.let { s -> runCatching { sub(SubtitleFile("English", fixUrl(s, spec.base))) } }
                         val u = MacCms.playerUrl(html) ?: return@withPermit
+                        
+                        DhLog.e("Scraper", ">>> fetchLinks ROUTING | Candidate: $serverName | URL: $u")
                         withTimeoutOrNull(20_000L) { Router.invoke(u, pageUrl, spec.base, sub, tracked) }
                         Unit
                     }
                 }
             }.awaitAll()
         }
+        
+        DhLog.e("Scraper", ">>> fetchLinks FINISHED | Final result found link: ${found.get()}")
         return found.get()
     }
 }
