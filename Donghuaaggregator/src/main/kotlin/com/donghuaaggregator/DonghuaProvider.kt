@@ -328,19 +328,23 @@ class DonghuaProvider : MainAPI() {
         }
     }
 
-    override suspend fun loadLinks(
+  override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
         DhLog.e("Provider", ">>> loadLinks TRIGGERED | data: '$data'")
-        if (!data.startsWith("dh::")) return false
         
-        val rest = data.removePrefix("dh::")
-        val mediaId = rest.substringBefore("::").toIntOrNull() ?: return false
+        // FIX: Extract everything after "dh::" to bypass Cloudstream's prepended mainUrl
+        val cleanedData = if (data.contains("dh::")) data.substringAfter("dh::") else {
+            DhLog.e("Provider", ">>> loadLinks FAILED | Payload missing 'dh::' signature")
+            return false
+        }
         
-        val afterId = rest.substringAfter("::")
+        val mediaId = cleanedData.substringBefore("::").toIntOrNull() ?: return false
+        
+        val afterId = cleanedData.substringAfter("::")
         val siteId = afterId.substringBefore("::")
         val payload = afterId.substringAfter("::", "")
         
@@ -349,6 +353,16 @@ class DonghuaProvider : MainAPI() {
             DhLog.e("Provider", ">>> loadLinks FAILED | No scraper found for siteId: '$siteId'")
             return false
         }
+        
+        val success = scraper.fetchLinks(payload, subtitleCallback, callback)
+        
+        if (!success) {
+            DhLog.e("Provider", ">>> AUTO-HEALING TRIGGERED | Scraper '$siteId' failed. Deleting mapping for Media ID $mediaId.")
+            DhPrefs.clearMapping(mediaId)
+        }
+        
+        return success
+    }
         
         val success = scraper.fetchLinks(payload, subtitleCallback, callback)
         
