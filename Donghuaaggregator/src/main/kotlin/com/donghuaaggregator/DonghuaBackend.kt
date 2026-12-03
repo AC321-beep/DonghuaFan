@@ -419,8 +419,6 @@ internal fun Element.iframeSrc(): String? = listOf(attr("data-lazy-src"), attr("
 
 // ────────────────────────── Router (URL normalization + extractor dispatch) ──────────────────────────
 
-// ────────────────────────── Router (URL normalization + extractor dispatch) ──────────────────────────
-
 object Router {
     private val RE_DM_TOKEN = Regex("""[?&]video=([a-zA-Z0-9_-]+)""")
     private val RE_OK_ID = Regex("""/video(?:embed)?/(\d+)""")
@@ -451,31 +449,14 @@ object Router {
         DhLog.e("Router", ">>> Router INVOKED | Normalized URL: '$u' | Base: '$base'")
         
         try {
-            val handled = when {
-                "rumble.com" in u || "rmbl.ws" in u -> { Rumble().getUrl(u, referer, sub, cb); true }
-                "odysee.com" in u -> { Odysee().getUrl(u, referer, sub, cb); true }
-                "mega.nz" in u || "mega.co.nz" in u -> { MegaNz().getUrl(u, referer, sub, cb); true }
-                "ok.ru" in u || "odnoklassniki" in u -> { OkRu().getUrl(u, referer, sub, cb); true }
-                "d.tube" in u -> { Dtube().getUrl(u, referer, sub, cb); true }
-                "dailymotion.com" in u -> { Dailymotion().getUrl(u, referer, sub, cb); true }
-                u.substringBefore('?').endsWith(".mp4", true) -> {
-                    DhLog.e("Router", ">>> Direct MP4 found: $u")
-                    cb(newExtractorLink("Direct", "Direct MP4", u, ExtractorLinkType.VIDEO) {
-                        this.referer = referer; this.quality = Qualities.Unknown.value
-                    })
-                    true
-                }
-                else -> false
-            }
-            
-            if (!handled) {
-                DhLog.e("Router", ">>> No native extractor matched. Passing to Cloudstream loadExtractor() for: $u")
-                loadExtractor(u, referer, sub, cb)
-            } else {
-                DhLog.e("Router", ">>> Handled natively by custom extractor for: $u")
-            }
-        } catch (e: CancellationException) { throw e }
-        catch (e: Exception) { DhLog.e("Router", ">>> Router CRASHED processing: $u", e) }
+            // Natively pass to Cloudstream extractors instead of hardcoding instances
+            DhLog.e("Router", ">>> Passing to Cloudstream loadExtractor() for native delegation: $u")
+            loadExtractor(u, referer, sub, cb)
+        } catch (e: CancellationException) { 
+            throw e 
+        } catch (e: Exception) { 
+            DhLog.e("Router", ">>> Router CRASHED processing: $u", e) 
+        }
     }
 }
 
