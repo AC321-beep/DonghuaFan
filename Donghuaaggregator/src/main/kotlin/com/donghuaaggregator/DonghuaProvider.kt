@@ -278,9 +278,11 @@ class DonghuaProvider : MainAPI() {
         newSearchResponseList(combined, next)
     }
 
-    override suspend fun load(url: String): LoadResponse {
-        val prefix = url.substringBefore(":")
-        val id = url.substringAfter(":").toIntOrNull() ?: throw ErrorLoadingException("Bad id: $url")
+   override suspend fun load(url: String): LoadResponse {
+        // BUG FIX: Uses substringAfterLast to bypass the colon in "https://"
+        val prefix = if (url.contains("simkl", true)) "simkl" else "al"
+        val idStr = url.substringAfterLast(":")
+        val id = idStr.toIntOrNull() ?: throw ErrorLoadingException("Bad id: $url (Extracted: $idStr)")
         
         val m = when (prefix) {
             "simkl" -> SimklFallback.media(id) ?: throw ErrorLoadingException("Simkl lookup failed")
