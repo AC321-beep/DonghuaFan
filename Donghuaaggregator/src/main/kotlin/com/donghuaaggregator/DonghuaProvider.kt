@@ -3,7 +3,10 @@ package com.donghuaaggregator
 import android.util.Log
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
 import org.json.JSONObject
 
 // ────────────────────── AniList Models ──────────────────────
@@ -26,6 +29,7 @@ data class AlMedia(
         (listOfNotNull(english, romaji, native) + synonyms).filter { it.isNotBlank() }.distinct()
 }
 
+// ────────────────────── HYBRID ENGINE 1: AniList ──────────────────────
 object AniList {
     private const val ENDPOINT = "https://graphql.anilist.co"
     private const val FIELDS = """
@@ -57,7 +61,6 @@ object AniList {
                 )
                 
                 val text = response.text
-                DhLog.d("AniList") { "Response Code: ${response.code} | Body: ${text.take(300)}" }
                 
                 if (response.code in listOf(403, 503) || 
                     text.contains("just a moment", ignoreCase = true) ||
@@ -65,16 +68,10 @@ object AniList {
                     text.contains("cf-browser-verification", ignoreCase = true)) {
                     
                     DhLog.e("AniList", "Cloudflare challenge detected for AniList API")
-                    
                     if (DhCf.solve(ENDPOINT)) {
-                        DhLog.d("AniList") { "CF solve successful, retrying request" }
                         val retryResponse = app.post(
                             ENDPOINT,
-                            headers = mapOf(
-                                "Content-Type" to "application/json",
-                                "Accept" to "application/json",
-                                "User-Agent" to DhCf.ua()
-                            ),
+                            headers = mapOf("Content-Type" to "application/json", "Accept" to "application/json", "User-Agent" to DhCf.ua()),
                             json = mapOf("query" to query, "variables" to vars)
                         )
                         return@withTimeoutOrNull JSONObject(retryResponse.text)
@@ -83,7 +80,6 @@ object AniList {
                         return@withTimeoutOrNull null
                     }
                 }
-                
                 JSONObject(text)
             } catch (e: Exception) {
                 DhLog.e("AniList", "API Request failed for vars: $vars", e)
@@ -106,8 +102,7 @@ object AniList {
             native = t?.optString("native")?.takeIf { it.isNotBlank() && it != "null" },
             synonyms = syn,
             cover = cover?.optString("extraLarge")?.takeIf { it.isNotBlank() } ?: cover?.optString("large"),
-            description = m.optString("description").takeIf { it.isNotBlank() && it != "null" }
-                ?.replace(Regex("<[^>]+>"), "")?.trim(),
+            description = m.optString("description").takeIf { it.isNotBlank() && it != "null" }?.replace(Regex("<[^>]+>"), "")?.trim(),
             genres = genres,
             score = m.optInt("averageScore").takeIf { it > 0 },
             episodes = m.optInt("episodes").takeIf { it > 0 },
@@ -126,12 +121,7 @@ object AniList {
             }
         """.trimIndent()
         
-        // Prevent explicit nulls from being serialized into the JSON variables payload
-        val vars = mutableMapOf<String, Any>(
-            "page" to pageNum,
-            "sort" to listOf(sort),
-            "country" to "CN"
-        )
+        val vars = mutableMapOf<String, Any>("page" to pageNum, "sort" to listOf(sort), "country" to "CN")
         format?.let { vars["format"] = it }
         status?.let { vars["status"] = it }
 
@@ -152,23 +142,72 @@ object AniList {
             }
         """.trimIndent()
         
-        val vars = mapOf(
-            "page" to pageNum,
-            "s" to query,
-            "country" to "CN"
-        )
-        
-        val root = post(q, vars) ?: return emptyList<AlMedia>() to false
+        val root = post(q, mapOf("page" to pageNum, "s" to query, "country" to "CN")) ?: return emptyList<AlMedia>() to false
         val pg = root.optJSONObject("data")?.optJSONObject("Page") ?: return emptyList<AlMedia>() to false
         val arr = pg.optJSONArray("media") ?: return emptyList<AlMedia>() to false
-        return (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(::parse) } to
-            (pg.optJSONObject("pageInfo")?.optBoolean("hasNextPage") ?: false)
+        return (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(::parse) } to (pg.optJSONObject("pageInfo")?.optBoolean("hasNextPage") ?: false)
     }
 
     suspend fun media(id: Int): AlMedia? {
         val q = """query(${'$'}id:Int){ Media(id:${'$'}id,type:ANIME){ $FIELDS } }"""
         val root = post(q, mapOf("id" to id)) ?: return null
         return root.optJSONObject("data")?.optJSONObject("Media")?.let(::parse)
+    }
+}
+
+// ────────────────────── HYBRID ENGINE 2: Simkl Fallback ──────────────────────
+data class SimklHit(val media: AlMedia, val anilistId: Int?)
+
+object SimklFallback {
+    // ⚠️ REQUIRED: Paste your free Simkl Client ID here. Get one instantly at: https://simkl.com/settings/developer/
+    private const val CLIENT_ID = "" 
+    private const val BASE_URL = "https://api.simkl.com"
+
+    suspend fun search(query: String): List<SimklHit> {
+        if (CLIENT_ID.isBlank()) {
+            DhLog.e("Simkl", "Simkl Client ID is missing! Skipping concurrent search.")
+            return emptyList()
+        }
+        val encoded = java.net.URLEncoder.encode(query, "UTF-8")
+        val url = "$BASE_URL/search/anime?q=$encoded&client_id=$CLIENT_ID"
+        val resp = runCatching { app.get(url).text }.getOrNull() ?: return emptyList()
+        val arr = runCatching { JSONArray(resp) }.getOrNull() ?: return emptyList()
+
+        return (0 until arr.length()).mapNotNull { i ->
+            val obj = arr.optJSONObject(i) ?: return@mapNotNull null
+            val title = obj.optString("title").takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val ids = obj.optJSONObject("ids")
+            val simklId = ids?.optInt("simkl")?.takeIf { it > 0 } ?: return@mapNotNull null
+            val anilistId = ids.optInt("anilist").takeIf { it > 0 }
+            val poster = obj.optString("poster").takeIf { it.isNotBlank() }?.let { "https://simkl.in/posters/${it}_m.webp" }
+
+            SimklHit(
+                media = AlMedia(
+                    id = simklId, romaji = title, english = title, native = null, synonyms = emptyList(),
+                    cover = poster, description = null, genres = emptyList(), score = null, episodes = null,
+                    year = obj.optInt("year").takeIf { it > 0 }, format = null
+                ),
+                anilistId = anilistId
+            )
+        }
+    }
+
+    suspend fun media(id: Int): AlMedia? {
+        if (CLIENT_ID.isBlank()) return null
+        val url = "$BASE_URL/anime/$id?client_id=$CLIENT_ID&extended=full"
+        val resp = runCatching { app.get(url).text }.getOrNull() ?: return null
+        val obj = runCatching { JSONObject(resp) }.getOrNull() ?: return null
+        
+        val title = obj.optString("title")
+        val poster = obj.optString("poster").takeIf { it.isNotBlank() }?.let { "https://simkl.in/posters/${it}_m.webp" }
+        val type = obj.optString("anime_type")
+        
+        return AlMedia(
+            id = id, romaji = title, english = title, native = null, synonyms = emptyList(),
+            cover = poster, description = obj.optString("overview"), genres = emptyList(), score = null,
+            episodes = obj.optInt("total_episodes").takeIf { it > 0 }, year = obj.optInt("year").takeIf { it > 0 },
+            format = if (type.equals("movie", true)) "MOVIE" else "TV"
+        )
     }
 }
 
@@ -194,8 +233,8 @@ class DonghuaProvider : MainAPI() {
 
     override val mainPage = mainPageOf(*cats.keys.map { it to it }.toTypedArray())
 
-    private fun AlMedia.toSearch(): AnimeSearchResponse =
-        newAnimeSearchResponse(display(), "al:$id", TvType.Anime) {
+    private fun AlMedia.toSearch(prefix: String = "al"): AnimeSearchResponse =
+        newAnimeSearchResponse(display(), "$prefix:$id", TvType.Anime) {
             posterUrl = cover
             year = this@toSearch.year
             if (format == "MOVIE") type = TvType.AnimeMovie
@@ -205,23 +244,48 @@ class DonghuaProvider : MainAPI() {
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val c = cats[request.name] ?: cats.getValue("Trending")
         val (items, next) = AniList.page(c.sort, c.format, c.status, page)
-        Log.i("DonghuaAggregator/Provider", "getMainPage '${request.name}' p$page -> ${items.size} items")
-        return newHomePageResponse(
-            HomePageList(request.name, items.map { it.toSearch() }, false),
-            hasNext = next
-        )
+        DhLog.e("Provider", ">>> getMainPage '${request.name}' p$page -> ${items.size} items")
+        return newHomePageResponse(HomePageList(request.name, items.map { it.toSearch("al") }, false), hasNext = next)
     }
 
-    override suspend fun search(query: String, page: Int): SearchResponseList {
-        val (items, next) = AniList.search(query, page)
-        return newSearchResponseList(items.map { it.toSearch() }, next)
+    override suspend fun search(query: String, page: Int): SearchResponseList = coroutineScope {
+        // DYNAMIC CONCURRENT HYBRID: Fires both requests simultaneously
+        val alDeferred = async { AniList.search(query, page) }
+        val simklDeferred = async {
+            if (page == 1) SimklFallback.search(query) else emptyList()
+        }
+
+        val (alItems, next) = alDeferred.await()
+        val simklHits = simklDeferred.await()
+
+        val existingAlIds = alItems.map { it.id }.toSet()
+        val existingTitles = alItems
+            .flatMap { it.allTitles() }
+            .map { TitleMatcher.norm(it) }
+            .filter { it.isNotEmpty() }
+            .toSet()
+
+        // Deduplicate Simkl results if AniList already found them
+        val uniqueSimkl = simklHits.filter { hit ->
+            val dupId = hit.anilistId != null && hit.anilistId in existingAlIds
+            val dupTitle = TitleMatcher.norm(hit.media.display()) in existingTitles
+            !dupId && !dupTitle
+        }
+
+        DhLog.e("Provider", ">>> Concurrent search '$query' p$page -> AniList:${alItems.size}, Simkl unique:${uniqueSimkl.size}")
+
+        val combined = alItems.map { it.toSearch("al") } + uniqueSimkl.map { it.media.toSearch("simkl") }
+        newSearchResponseList(combined, next)
     }
 
     override suspend fun load(url: String): LoadResponse {
-    // Extracts the digits following "al:" from anywhere in the URL string
-    val id = url.substringAfter("al:").toIntOrNull() ?: throw ErrorLoadingException("Bad id: $url")
-    // ...
-        val m = AniList.media(id) ?: throw ErrorLoadingException("AniList lookup failed")
+        val prefix = url.substringBefore(":")
+        val id = url.substringAfter(":").toIntOrNull() ?: throw ErrorLoadingException("Bad id: $url")
+        
+        val m = when (prefix) {
+            "simkl" -> SimklFallback.media(id) ?: throw ErrorLoadingException("Simkl lookup failed")
+            else -> AniList.media(id) ?: throw ErrorLoadingException("AniList lookup failed")
+        }
 
         var src = DhPrefs.getMapping(id)
         var eps = if (src != null) DhRegistry.episodes(src, id) else emptyList()
@@ -240,7 +304,7 @@ class DonghuaProvider : MainAPI() {
 
         val siteId = src?.siteId
         val tagged = if (siteId != null) eps.map { e ->
-            newEpisode("dh::$siteId::${e.data}") {
+            newEpisode("dh::$id::$siteId::${e.data}") {
                 name = e.name
                 episode = e.episode
                 season = e.season
@@ -249,7 +313,7 @@ class DonghuaProvider : MainAPI() {
             }
         } else emptyList()
 
-        DhLog.i("Provider", "${m.display()} -> ${siteId ?: "no source"} (${tagged.size} eps)")
+        DhLog.e("Provider", ">>> ${m.display()} -> ${siteId ?: "no source"} (${tagged.size} eps)")
 
         return newAnimeLoadResponse(m.display(), url, if (m.format == "MOVIE") TvType.AnimeMovie else TvType.Anime) {
             posterUrl = m.cover
@@ -262,29 +326,21 @@ class DonghuaProvider : MainAPI() {
         }
     }
 
-   override suspend fun loadLinks(
+    override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
-        DhLog.e("Provider", ">>> loadLinks TRIGGERED | Raw data string: '$data'")
-        
-        if (!data.startsWith("dh::")) {
-            DhLog.e("Provider", ">>> loadLinks FAILED | Data does not start with 'dh::'")
-            return false
-        }
+        DhLog.e("Provider", ">>> loadLinks TRIGGERED | data: '$data'")
+        if (!data.startsWith("dh::")) return false
         
         val rest = data.removePrefix("dh::")
-        val siteId = rest.substringBefore("::")
-        val payload = rest.substringAfter("::", "")
+        val mediaId = rest.substringBefore("::").toIntOrNull() ?: return false
         
-        DhLog.e("Provider", ">>> loadLinks PARSED | siteId: '$siteId' | payload: '$payload'")
-        
-        if (payload.isBlank()) {
-            DhLog.e("Provider", ">>> loadLinks FAILED | Payload is blank")
-            return false
-        }
+        val afterId = rest.substringAfter("::")
+        val siteId = afterId.substringBefore("::")
+        val payload = afterId.substringAfter("::", "")
         
         val scraper = DhRegistry.byId(siteId) 
         if (scraper == null) {
@@ -292,10 +348,14 @@ class DonghuaProvider : MainAPI() {
             return false
         }
         
-        DhLog.e("Provider", ">>> loadLinks DISPATCHING | Handing payload to scraper: ${scraper.displayName}")
-        val result = scraper.fetchLinks(payload, subtitleCallback, callback)
-        DhLog.e("Provider", ">>> loadLinks RESULT | Scraper returned: $result")
+        val success = scraper.fetchLinks(payload, subtitleCallback, callback)
         
-        return result
+        // AUTO-HEALING: If scraper returns 0 video links, delete the mapping to force a new site search next time
+        if (!success) {
+            DhLog.e("Provider", ">>> AUTO-HEALING TRIGGERED | Scraper '$siteId' failed. Deleting mapping for Media ID $mediaId.")
+            DhPrefs.clearMapping(mediaId)
+        }
+        
+        return success
     }
 }
