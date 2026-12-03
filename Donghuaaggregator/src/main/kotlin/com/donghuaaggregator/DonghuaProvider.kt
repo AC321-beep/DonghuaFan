@@ -249,7 +249,6 @@ class DonghuaProvider : MainAPI() {
     }
 
     override suspend fun search(query: String, page: Int): SearchResponseList = coroutineScope {
-        // DYNAMIC CONCURRENT HYBRID: Fires both requests simultaneously
         val alDeferred = async { AniList.search(query, page) }
         val simklDeferred = async {
             if (page == 1) SimklFallback.search(query) else emptyList()
@@ -265,7 +264,6 @@ class DonghuaProvider : MainAPI() {
             .filter { it.isNotEmpty() }
             .toSet()
 
-        // Deduplicate Simkl results if AniList already found them
         val uniqueSimkl = simklHits.filter { hit ->
             val dupId = hit.anilistId != null && hit.anilistId in existingAlIds
             val dupTitle = TitleMatcher.norm(hit.media.display()) in existingTitles
@@ -278,8 +276,7 @@ class DonghuaProvider : MainAPI() {
         newSearchResponseList(combined, next)
     }
 
-   override suspend fun load(url: String): LoadResponse {
-        // BUG FIX: Uses substringAfterLast to bypass the colon in "https://"
+    override suspend fun load(url: String): LoadResponse {
         val prefix = if (url.contains("simkl", true)) "simkl" else "al"
         val idStr = url.substringAfterLast(":")
         val id = idStr.toIntOrNull() ?: throw ErrorLoadingException("Bad id: $url (Extracted: $idStr)")
@@ -328,7 +325,7 @@ class DonghuaProvider : MainAPI() {
         }
     }
 
-  override suspend fun loadLinks(
+    override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
         subtitleCallback: (SubtitleFile) -> Unit,
@@ -336,14 +333,14 @@ class DonghuaProvider : MainAPI() {
     ): Boolean {
         DhLog.e("Provider", ">>> loadLinks TRIGGERED | data: '$data'")
         
-        // FIX: Extract everything after "dh::" to bypass Cloudstream's prepended mainUrl
-        val cleanedData = if (data.contains("dh::")) data.substringAfter("dh::") else {
+        val cleanedData = if (data.contains("dh::")) {
+            data.substringAfter("dh::")
+        } else {
             DhLog.e("Provider", ">>> loadLinks FAILED | Payload missing 'dh::' signature")
             return false
         }
         
         val mediaId = cleanedData.substringBefore("::").toIntOrNull() ?: return false
-        
         val afterId = cleanedData.substringAfter("::")
         val siteId = afterId.substringBefore("::")
         val payload = afterId.substringAfter("::", "")
@@ -356,17 +353,6 @@ class DonghuaProvider : MainAPI() {
         
         val success = scraper.fetchLinks(payload, subtitleCallback, callback)
         
-        if (!success) {
-            DhLog.e("Provider", ">>> AUTO-HEALING TRIGGERED | Scraper '$siteId' failed. Deleting mapping for Media ID $mediaId.")
-            DhPrefs.clearMapping(mediaId)
-        }
-        
-        return success
-    }
-        
-        val success = scraper.fetchLinks(payload, subtitleCallback, callback)
-        
-        // AUTO-HEALING: If scraper returns 0 video links, delete the mapping to force a new site search next time
         if (!success) {
             DhLog.e("Provider", ">>> AUTO-HEALING TRIGGERED | Scraper '$siteId' failed. Deleting mapping for Media ID $mediaId.")
             DhPrefs.clearMapping(mediaId)
