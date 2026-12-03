@@ -25,7 +25,6 @@ object DhLog {
 
     fun init(ctx: Context) {
         verbose = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_VERBOSE, false)
-        // Aggressive start log
         Log.e(TAG, "[DH_DEBUG] DhLog Initialized. Verbose Logging is: $verbose")
     }
 
@@ -35,7 +34,6 @@ object DhLog {
         Log.e(TAG, "[DH_DEBUG] Verbose Logging toggled to: $on")
     }
 
-    // Force ALL debug and info logs as Log.e so they bypass Cloudstream's log suppression
     fun d(tag: String, msg: () -> String) { 
         if (verbose) Log.e("$TAG/$tag", "[DH_DEBUG] ${msg()}") 
     }
@@ -211,7 +209,7 @@ object DhRegistry {
         val scored = coroutineScope {
             live.map { s -> async { sem.withPermit { try { val hits = withTimeoutOrNull(TIMEOUT) { s.findShow(titles, year) }; if (hits == null) { fail(s.id); return@withPermit emptyList() }; ok(s.id); hits.mapNotNull { h -> val sc = TitleMatcher.score(titles, h.title, year, h.year); if (sc >= TitleMatcher.THRESHOLD) DhSource(s.id, h.url, h.title, sc) else null } } catch (e: CancellationException) { throw e } catch (e: Exception) { fail(s.id); emptyList() } } } }.awaitAll().flatten()
         }
-        DhLog.d("Registry") { "resolve '${titles.firstOrNull()}' ->${scored.size} candidate(s)" }
+        DhLog.d("Registry") { "resolve '${titles.firstOrNull()}' -> ${scored.size} candidate(s)" }
         return scored.maxWithOrNull(compareBy<DhSource> { it.score }.thenByDescending { byId(it.siteId)?.priority ?: 100 })
     }
     suspend fun episodes(src: DhSource, anilistId: Int): List<Episode> {
