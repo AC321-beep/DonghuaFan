@@ -118,12 +118,14 @@ class AnimexinSource : DonghuaSource() {
                 }
             }.awaitAll()
 
-            document.select("iframe").forEach { iframe ->
-                val src = iframe.attr("src").ifBlank { iframe.attr("data-src") }.ifBlank { iframe.attr("data-lazy-src") }
-                if (src.isNotBlank() && !src.contains("youtube", true) && !src.contains("disqus", true)) {
-                    invokeExtractor(src)
+           document.select("iframe").map { iframe ->
+                async {
+                    val src = iframe.attr("src").ifBlank { iframe.attr("data-src") }.ifBlank { iframe.attr("data-lazy-src") }
+                    if (src.isNotBlank() && !src.contains("youtube", true) && !src.contains("disqus", true)) {
+                        invokeExtractor(src)
+                    }
                 }
-            }
+            }.awaitAll()
         }
         return foundAny
     }
