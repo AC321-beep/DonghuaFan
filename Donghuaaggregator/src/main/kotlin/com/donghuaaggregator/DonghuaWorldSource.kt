@@ -11,7 +11,7 @@ import kotlinx.coroutines.coroutineScope
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
 
-class DonghuaWorldSource : DonghuaSource {
+class DonghuaWorldSource : DonghuaSource() {
     override val name = "DonghuaWorld"
     override val requiresCloudflare = false
     private val mainUrl = "https://donghuaworld.com"
