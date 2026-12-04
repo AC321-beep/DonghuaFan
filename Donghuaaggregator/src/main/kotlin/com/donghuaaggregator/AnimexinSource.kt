@@ -12,7 +12,7 @@ import org.jsoup.nodes.Element
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 
-class AnimexinSource : DonghuaSource {
+class AnimexinSource : DonghuaSource() {
     override val name = "AnimeXin"
     override val requiresCloudflare = true
     private val mainUrl = "https://animexin.dev"
