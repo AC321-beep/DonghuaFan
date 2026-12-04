@@ -12,7 +12,7 @@ import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
 
-class NarulDonghuaSource : DonghuaSource {
+class NarulDonghuaSource : DonghuaSource() {
     override val name = "NarulDonghua"
     override val requiresCloudflare = false
     private val mainUrl = "https://naruldonghua.com"
