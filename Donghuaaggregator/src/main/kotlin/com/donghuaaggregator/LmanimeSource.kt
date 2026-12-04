@@ -10,7 +10,7 @@ import kotlinx.coroutines.coroutineScope
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
 
-class LmanimeSource : DonghuaSource {
+class LmanimeSource : DonghuaSource() {
     override val name = "LMANIME"
     override val requiresCloudflare = false
     private val mainUrl = "https://lmanime.com"
