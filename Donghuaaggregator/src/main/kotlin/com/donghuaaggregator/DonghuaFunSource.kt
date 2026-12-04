@@ -11,7 +11,7 @@ import kotlinx.coroutines.coroutineScope
 import org.jsoup.nodes.Element
 import java.net.URLDecoder
 
-class DonghuaFunSource : DonghuaSource {
+class DonghuaFunSource : DonghuaSource() {
     override val name = "Donghuafun (4K)"
     override val requiresCloudflare = false
     private val mainUrl = "https://donghuafun.com"
