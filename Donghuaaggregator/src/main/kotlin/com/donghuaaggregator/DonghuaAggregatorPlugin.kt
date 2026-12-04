@@ -14,25 +14,28 @@ class DonghuaAggregatorPlugin : Plugin() {
 
         // Build the Extension Settings menu
         this.registerSettings(context) {
+            
+            // Providers arranged in alphabetical order
             val allSources = listOf(
-                "AnimeXin", 
-                "Anime4i", 
-                "DonghuaStream", 
-                "AnimeKhor", 
-                "LMANIME", 
-                "Lucifer Donghua", 
-                "NarulDonghua", 
-                "Dongsub", 
-                "DonghuaWorld", 
-                "Donghuafun (4K)"
+                "Anime4i",
+                "AnimeKhor",
+                "AnimeXin",
+                "Donghuafun (4K)",
+                "DonghuaStream",
+                "DonghuaWorld",
+                "Dongsub",
+                "LMANIME",
+                "Lucifer Donghua",
+                "NarulDonghua"
             )
             
             // Specify which providers should be ON by default on a fresh install
             val defaultEnabledSources = setOf(
                 "Anime4i", 
-                "Dongsub", 
-                "LMANIME", 
-                "AnimeXin"
+                "AnimeKhor", 
+                "AnimeXin", 
+                "Donghuafun (4K)", 
+                "DonghuaStream"
             )
 
             allSources.forEach { sourceName ->
