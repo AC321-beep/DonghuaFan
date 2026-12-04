@@ -12,7 +12,8 @@ import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
 
-class Anime4iSource : DonghuaSource {
+class Anime4iSource : DonghuaSource()
+{
     override val name = "Anime4i"
     override val requiresCloudflare = false
     private val mainUrl = "https://anime4i.com"
