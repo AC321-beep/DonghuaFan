@@ -12,7 +12,7 @@ import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
 
-class DonghuastreamSource : DonghuaSource {
+class DonghuastreamSource : DonghuaSource() {
     override val name = "DonghuaStream"
     override val requiresCloudflare = false
     private val mainUrl = "https://donghuastream.org"
