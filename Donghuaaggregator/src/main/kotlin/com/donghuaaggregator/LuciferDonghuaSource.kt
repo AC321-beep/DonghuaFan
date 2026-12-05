@@ -14,8 +14,8 @@ import java.net.URLDecoder
 
 class LuciferDonghuaSource : DonghuaSource() {
     override var name = "Lucifer Donghua"
-    override var requiresCloudflare = false
-    private val mainUrl = "https://luciferdonghua.in"
+    override var mainUrl = "https://luciferdonghua.in"
+    override val requiresCloudflare = false
 
     override suspend fun getLatest(page: Int): List<SearchResponse> {
         val url = if (page == 1) "$mainUrl/anime/?order=update" else "$mainUrl/anime/page/$page/?order=update"
@@ -54,15 +54,17 @@ class LuciferDonghuaSource : DonghuaSource() {
         var found = false
 
         coroutineScope {
-            doc.select("iframe").forEach { iframe ->
-                val src = iframe.attr("data-src").ifBlank { iframe.attr("src") }
-                if (src.isNotBlank() && !src.contains("youtube")) {
-                    if (src.contains("dailymotion")) DailymotionCustomDong().getUrl(src, mainUrl, subtitleCallback, callback)
-                    else if (src.contains("ok.ru")) OkRuCustom().getUrl(src, mainUrl, subtitleCallback, callback)
-                    else loadExtractor(src, mainUrl, subtitleCallback, callback)
-                    found = true
+            doc.select("iframe").map { iframe ->
+                async {
+                    val src = iframe.attr("data-src").ifBlank { iframe.attr("src") }
+                    if (src.isNotBlank() && !src.contains("youtube")) {
+                        if (src.contains("dailymotion")) DailymotionCustomDong().getUrl(src, mainUrl, subtitleCallback, callback)
+                        else if (src.contains("ok.ru")) OkRuCustom().getUrl(src, mainUrl, subtitleCallback, callback)
+                        else loadExtractor(src, mainUrl, subtitleCallback, callback)
+                        found = true
+                    }
                 }
-            }
+            }.awaitAll()
             
             val playerJson = Regex("""var\s+player_aaaa\s*=\s*(\{.*?\})\s*;""", RegexOption.DOT_MATCHES_ALL).find(html)?.groupValues?.get(1)
             if (playerJson != null) {
