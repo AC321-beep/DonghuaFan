@@ -203,7 +203,9 @@ open class Rumble : ExtractorApi() {
             variants?.forEach(callback)
         } else if (cleanUrl.contains(".mp4", true)) {
             val precedingText = scriptData.substring(Math.max(0, match.range.first - 150), match.range.first)
-            val qMatch = Regex("""(?:\\"h\\"|"h")\s*:\s*(\d{3,4})""").findAll(precedingText).lastOrNull() ?: Regex("""(?:\\"|")(\d{3,4})(?:\\"|")\s*:\s*\{""").findAll(precedingText).lastOrNull()
+           val hMatch = Regex("""(?:\\"h\\"|"h")\s*:\s*(\d{3,4})""").findAll(precedingText).lastOrNull()
+val braceMatch = Regex("""(?:\\"|")(\d{3,4})(?:\\"|")\s*:\s*\{""").findAll(precedingText).lastOrNull()
+val qMatch = hMatch ?: braceMatch
             val displayLabel = if (qMatch != null) "$labelBase ${qMatch.groupValues[1]}p" else labelBase
             callback(newExtractorLink(name, displayLabel, cleanUrl, INFER_TYPE) { this.referer = referer; this.quality = Qualities.Unknown.value })
         }
