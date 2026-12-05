@@ -12,11 +12,10 @@ import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
 
-class Anime4iSource : DonghuaSource()
-{
+class Anime4iSource : DonghuaSource() {
     override var name = "Anime4i"
-    override var requiresCloudflare = false
-    private val mainUrl = "https://anime4i.com"
+    override var mainUrl = "https://anime4i.com"
+    override val requiresCloudflare = false
 
     override suspend fun getLatest(page: Int): List<SearchResponse> {
         val url = if (page == 1) "$mainUrl/anime/?status=&type=&order=update" else "$mainUrl/anime/page/$page/?status=&type=&order=update"
@@ -42,11 +41,7 @@ class Anime4iSource : DonghuaSource()
             val href = info.attr("href").ifBlank { info.selectFirst("a")?.attr("href") } ?: return@mapNotNull null
             val epNumStr = info.attr("data-num").ifBlank { info.selectFirst(".epl-num")?.text() }
             val epNum = Regex("""\d+""").find(epNumStr ?: "")?.value?.toIntOrNull()
-            
-            newEpisode(href) {
-                this.name = info.attr("title").ifBlank { "Episode $epNum" }
-                this.episode = epNum
-            }
+            newEpisode(href) { this.name = info.attr("title").ifBlank { "Episode $epNum" }; this.episode = epNum }
         }.reversed()
     }
 
@@ -55,7 +50,7 @@ class Anime4iSource : DonghuaSource()
         var found = false
 
         coroutineScope {
-            doc.select("select.mirror option, .mobius option").forEach { option ->
+            doc.select("select.mirror option, .mobius option").map { option ->
                 async {
                     val raw = option.attr("value").ifBlank { option.attr("data-em") }.trim()
                     if (raw.isNotBlank()) {
@@ -69,15 +64,17 @@ class Anime4iSource : DonghuaSource()
                         }
                     }
                 }
-            }
+            }.awaitAll()
 
-            doc.select("iframe").forEach { iframe ->
-                val src = iframe.attr("src")
-                if (src.isNotBlank() && !src.contains("youtube")) {
-                    loadExtractor(src, mainUrl, subtitleCallback, callback)
-                    found = true
+            doc.select("iframe").map { iframe ->
+                async {
+                    val src = iframe.attr("src")
+                    if (src.isNotBlank() && !src.contains("youtube")) {
+                        loadExtractor(src, mainUrl, subtitleCallback, callback)
+                        found = true
+                    }
                 }
-            }
+            }.awaitAll()
         }
         return found
     }
@@ -86,8 +83,6 @@ class Anime4iSource : DonghuaSource()
         val link = selectFirst("a") ?: return null
         val title = link.attr("title").ifEmpty { this.selectFirst(".tt")?.text() } ?: return null
         val img = selectFirst("img")
-        return newAnimeSearchResponse(title, link.attr("href"), TvType.Anime) {
-            this.posterUrl = img?.attr("data-src")?.ifBlank { img.attr("src") }
-        }
+        return newAnimeSearchResponse(title, link.attr("href"), TvType.Anime) { this.posterUrl = img?.attr("data-src")?.ifBlank { img.attr("src") } }
     }
 }
