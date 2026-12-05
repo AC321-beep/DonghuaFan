@@ -14,8 +14,8 @@ import java.net.URLEncoder
 
 class DongsubSource : DonghuaSource() {
     override var name = "Dongsub"
-    override var requiresCloudflare = false
-    private val mainUrl = "https://www.dongsub.net"
+    override var mainUrl = "https://www.dongsub.net"
+    override val requiresCloudflare = false
 
     override suspend fun getLatest(page: Int): List<SearchResponse> {
         val doc = app.get(if (page == 1) "$mainUrl/search/label/Episode?max-results=20" else "$mainUrl/search/label/Episode?max-results=20&page=$page").document
