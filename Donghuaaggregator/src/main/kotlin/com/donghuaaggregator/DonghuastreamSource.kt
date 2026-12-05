@@ -13,8 +13,8 @@ import org.jsoup.nodes.Element
 import java.net.URLEncoder
 
 class DonghuastreamSource : DonghuaSource() {
-    override val name = "DonghuaStream"
-    override val requiresCloudflare = false
+    override var name = "DonghuaStream"
+    override var requiresCloudflare = false
     private val mainUrl = "https://donghuastream.org"
 
     override suspend fun getLatest(page: Int): List<SearchResponse> {
