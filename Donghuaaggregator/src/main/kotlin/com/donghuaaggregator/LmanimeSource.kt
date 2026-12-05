@@ -11,8 +11,8 @@ import org.jsoup.nodes.Element
 import java.net.URLEncoder
 
 class LmanimeSource : DonghuaSource() {
-    override val name = "LMANIME"
-    override val requiresCloudflare = false
+    override var name = "LMANIME"
+    override var requiresCloudflare = false
     private val mainUrl = "https://lmanime.com"
 
     override suspend fun getLatest(page: Int): List<SearchResponse> {
