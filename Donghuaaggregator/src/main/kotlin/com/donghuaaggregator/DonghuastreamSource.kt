@@ -27,6 +27,21 @@ class DonghuastreamSource : DonghuaSource() {
         return app.get(url).document.select("div.listupd > article").mapNotNull { it.toSearchResult() }
     }
 
+    override suspend fun getTrending(page: Int): List<SearchResponse> {
+        val url = if (page == 1) "$mainUrl/anime/?status=&type=&order=trending" else "$mainUrl/anime/?status=&type=&order=trending&page=$page"
+        return app.get(url).document.select("div.listupd > article").mapNotNull { it.toSearchResult() }
+    }
+
+    override suspend fun getMovies(page: Int): List<SearchResponse> {
+        val url = if (page == 1) "$mainUrl/anime/?status=&type=movie&order=update" else "$mainUrl/anime/?status=&type=movie&order=update&page=$page"
+        return app.get(url).document.select("div.listupd > article").mapNotNull { it.toSearchResult() }
+    }
+
+    override suspend fun getCompleted(page: Int): List<SearchResponse> {
+        val url = if (page == 1) "$mainUrl/anime/?status=completed&type=&order=update" else "$mainUrl/anime/?status=completed&type=&order=update&page=$page"
+        return app.get(url).document.select("div.listupd > article").mapNotNull { it.toSearchResult() }
+    }
+
     override suspend fun search(query: String): List<SearchResponse> {
         val encoded = URLEncoder.encode(query, "UTF-8")
         val doc = app.get("$mainUrl/pagg/1/?s=$encoded").document
