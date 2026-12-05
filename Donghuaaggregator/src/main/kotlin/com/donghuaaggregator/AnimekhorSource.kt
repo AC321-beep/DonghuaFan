@@ -13,8 +13,8 @@ import org.jsoup.nodes.Element
 import java.net.URLEncoder
 
 class AnimekhorSource : DonghuaSource() {
-    override val name = "AnimeKhor"
-    override val requiresCloudflare = true
+    override var name = "AnimeKhor"
+    override var requiresCloudflare = true
     private val mainUrl = "https://animekhor.org"
 
     override suspend fun getLatest(page: Int): List<SearchResponse> {
