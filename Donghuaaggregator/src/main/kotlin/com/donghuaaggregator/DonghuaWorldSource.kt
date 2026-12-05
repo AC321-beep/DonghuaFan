@@ -12,8 +12,8 @@ import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
 
 class DonghuaWorldSource : DonghuaSource() {
-    override val name = "DonghuaWorld"
-    override val requiresCloudflare = false
+    override var name = "DonghuaWorld"
+    override var requiresCloudflare = false
     private val mainUrl = "https://donghuaworld.com"
 
     override suspend fun getLatest(page: Int): List<SearchResponse> {
