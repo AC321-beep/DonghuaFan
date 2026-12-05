@@ -14,6 +14,9 @@ import kotlinx.coroutines.withContext
 @CloudstreamPlugin
 class DonghuaAggregatorPlugin : Plugin() {
     override fun load(context: Context) {
+        val prefs = context.getSharedPreferences("donghua_sources_prefs", Context.MODE_PRIVATE)
+        DhLogger.isVerbose = prefs.getBoolean("enable_verbose_logging", false)
+        
         registerMainAPI(DonghuaAggregator())
 
         openSettings = {
@@ -27,17 +30,13 @@ class DonghuaAggregatorPlugin : Plugin() {
                 )
                 val options = providerNames + "🔧 [DEBUG] Enable Verbose Logging"
 
-                val prefs = context.getSharedPreferences("donghua_sources_prefs", Context.MODE_PRIVATE)
                 val checkedStates = BooleanArray(options.size)
-                
                 val defaultEnabled = setOf("AnimeXin", "AnimeKhor", "Anime4i", "DonghuaStream", "Donghuafun (4K)")
 
-                // Load Providers
                 for (i in providerNames.indices) {
                     checkedStates[i] = prefs.getBoolean("enable_source_${providerNames[i]}", defaultEnabled.contains(providerNames[i]))
                 }
-                // Load Verbose Logging
-                checkedStates[providerNames.size] = prefs.getBoolean("enable_verbose_logging", false)
+                checkedStates[providerNames.size] = DhLogger.isVerbose
 
                 activity.runOnUiThread {
                     if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
@@ -62,9 +61,10 @@ class DonghuaAggregatorPlugin : Plugin() {
                                 }
                             }
                             
-                            val wasVerbose = prefs.getBoolean("enable_verbose_logging", false)
-                            if (wasVerbose != checkedStates[providerNames.size]) {
-                                editor.putBoolean("enable_verbose_logging", checkedStates[providerNames.size])
+                            val isNowVerbose = checkedStates[providerNames.size]
+                            if (DhLogger.isVerbose != isNowVerbose) {
+                                editor.putBoolean("enable_verbose_logging", isNowVerbose)
+                                DhLogger.isVerbose = isNowVerbose 
                                 changed = true
                             }
                             
