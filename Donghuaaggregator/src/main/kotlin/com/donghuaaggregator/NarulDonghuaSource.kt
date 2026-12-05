@@ -14,8 +14,8 @@ import java.net.URLEncoder
 
 class NarulDonghuaSource : DonghuaSource() {
     override var name = "NarulDonghua"
-    override var requiresCloudflare = false
-    private val mainUrl = "https://naruldonghua.com"
+    override var mainUrl = "https://naruldonghua.com"
+    override val requiresCloudflare = false
 
     override suspend fun getLatest(page: Int): List<SearchResponse> {
         val url = if (page == 1) "$mainUrl/anime/?status=&type=&order=update" else "$mainUrl/anime/page/$page/?status=&type=&order=update"
@@ -68,19 +68,23 @@ class NarulDonghuaSource : DonghuaSource() {
         }
 
         coroutineScope {
-            doc.select("iframe").forEach { iframe ->
-                val src = iframe.attr("data-src").ifBlank { iframe.attr("src") }
-                if (src.isNotBlank() && !src.contains("youtube")) async { resolve(src) }
-            }
-
-            doc.select("select.mirror option[value], .mobius option[value]").forEach { option ->
-                val raw = option.attr("value").ifBlank { option.attr("data-em") }.trim()
-                if (raw.isNotBlank()) {
-                    val decoded = try { String(Base64.decode(raw, Base64.DEFAULT)).trim() } catch (e: Exception) { raw }
-                    val src = if (decoded.contains("<iframe", true)) Jsoup.parse(decoded).selectFirst("iframe")?.attr("src") else decoded
-                    if (!src.isNullOrBlank()) async { resolve(src) }
+            doc.select("iframe").map { iframe ->
+                async {
+                    val src = iframe.attr("data-src").ifBlank { iframe.attr("src") }
+                    if (src.isNotBlank() && !src.contains("youtube")) resolve(src)
                 }
-            }
+            }.awaitAll()
+
+            doc.select("select.mirror option[value], .mobius option[value]").map { option ->
+                async {
+                    val raw = option.attr("value").ifBlank { option.attr("data-em") }.trim()
+                    if (raw.isNotBlank()) {
+                        val decoded = try { String(Base64.decode(raw, Base64.DEFAULT)).trim() } catch (e: Exception) { raw }
+                        val src = if (decoded.contains("<iframe", true)) Jsoup.parse(decoded).selectFirst("iframe")?.attr("src") else decoded
+                        if (!src.isNullOrBlank()) resolve(src)
+                    }
+                }
+            }.awaitAll()
         }
         return found
     }
