@@ -10,34 +10,24 @@ import com.lagradost.cloudstream3.plugins.Plugin
 @CloudstreamPlugin
 class DonghuaAggregatorPlugin : Plugin() {
     override fun load(context: Context) {
-        // Register the aggregator exactly once on boot
         registerMainAPI(DonghuaAggregator())
 
         openSettings = {
             val activity = CommonActivity.activity
             if (activity != null && !activity.isFinishing && !activity.isDestroyed) {
                 
-                // Alphabetical list of your 10 providers
                 val providerNames = arrayOf(
-                    "Anime4i",
-                    "AnimeKhor",
-                    "AnimeXin",
-                    "Donghuafun (4K)",
-                    "DonghuaStream",
-                    "DonghuaWorld",
-                    "Dongsub",
-                    "LMANIME",
-                    "Lucifer Donghua",
-                    "NarulDonghua"
+                    "Anime4i", "AnimeKhor", "AnimeXin", "Donghuafun (4K)", 
+                    "DonghuaStream", "DonghuaWorld", "Dongsub", 
+                    "LMANIME", "Lucifer Donghua", "NarulDonghua"
                 )
 
                 val prefs = context.getSharedPreferences("donghua_sources_prefs", Context.MODE_PRIVATE)
                 val checkedStates = BooleanArray(providerNames.size)
                 
-                // Defaults for a fresh install (true for the 5 you requested, false for the rest)
+                // Set requested defaults
                 val defaultEnabled = setOf("AnimeXin", "AnimeKhor", "Anime4i", "DonghuaStream", "Donghuafun (4K)")
 
-                // Load current states
                 for (i in providerNames.indices) {
                     checkedStates[i] = prefs.getBoolean("enable_source_${providerNames[i]}", defaultEnabled.contains(providerNames[i]))
                 }
