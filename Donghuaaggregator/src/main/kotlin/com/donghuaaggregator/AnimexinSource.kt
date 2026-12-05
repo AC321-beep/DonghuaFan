@@ -13,9 +13,9 @@ import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 
 class AnimexinSource : DonghuaSource() {
-    override val name = "AnimeXin"
+    override var name = "AnimeXin"
+    override var mainUrl = "https://animexin.dev"
     override val requiresCloudflare = true
-    private val mainUrl = "https://animexin.dev"
 
     override suspend fun getLatest(page: Int): List<SearchResponse> {
         val url = if (page == 1) "$mainUrl/anime/?status=&type=&order=update" 
@@ -68,7 +68,7 @@ class AnimexinSource : DonghuaSource() {
         val extractedIframeUrls = ConcurrentHashMap.newKeySet<String>()
         var foundAny = false
 
-        fun invokeExtractor(iframeUrl: String) {
+        suspend fun invokeExtractor(iframeUrl: String) {
             var finalUrl = iframeUrl.trim()
             if (finalUrl.startsWith("//")) finalUrl = "https:$finalUrl"
             if (!finalUrl.startsWith("http")) finalUrl = "https://$finalUrl"
@@ -118,7 +118,8 @@ class AnimexinSource : DonghuaSource() {
                 }
             }.awaitAll()
 
-           document.select("iframe").map { iframe ->
+            // FIX: Use map { async { ... } }.awaitAll() instead of forEach for suspend functions
+            document.select("iframe").map { iframe ->
                 async {
                     val src = iframe.attr("src").ifBlank { iframe.attr("data-src") }.ifBlank { iframe.attr("data-lazy-src") }
                     if (src.isNotBlank() && !src.contains("youtube", true) && !src.contains("disqus", true)) {
