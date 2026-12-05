@@ -8,7 +8,6 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import org.json.JSONObject
-import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
 
@@ -24,6 +23,21 @@ class DongsubSource : DonghuaSource() {
 
     override suspend fun getPopular(page: Int): List<SearchResponse> {
         val doc = app.get(if (page == 1) "$mainUrl/search/label/Series?max-results=20" else "$mainUrl/search/label/Series?max-results=20&page=$page").document
+        return doc.select("article.post-outer-container").mapNotNull { it.toSearchResult() }
+    }
+
+    override suspend fun getTrending(page: Int): List<SearchResponse> {
+        val doc = app.get(if (page == 1) "$mainUrl/search/label/Series?max-results=20" else "$mainUrl/search/label/Series?max-results=20&page=$page").document
+        return doc.select("article.post-outer-container").mapNotNull { it.toSearchResult() }
+    }
+
+    override suspend fun getMovies(page: Int): List<SearchResponse> {
+        val doc = app.get(if (page == 1) "$mainUrl/search/label/Movie?max-results=20" else "$mainUrl/search/label/Movie?max-results=20&page=$page").document
+        return doc.select("article.post-outer-container").mapNotNull { it.toSearchResult() }
+    }
+
+    override suspend fun getCompleted(page: Int): List<SearchResponse> {
+        val doc = app.get(if (page == 1) "$mainUrl/search/label/Completed?max-results=20" else "$mainUrl/search/label/Completed?max-results=20&page=$page").document
         return doc.select("article.post-outer-container").mapNotNull { it.toSearchResult() }
     }
 
