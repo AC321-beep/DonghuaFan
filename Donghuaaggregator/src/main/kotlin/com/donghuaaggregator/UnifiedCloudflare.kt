@@ -16,6 +16,8 @@ import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import android.graphics.Bitmap
+import android.os.SystemClock
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
