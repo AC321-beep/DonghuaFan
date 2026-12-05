@@ -1,5 +1,6 @@
 package com.donghuaaggregator.sources
 
+import android.util.Base64
 import com.donghuaaggregator.*
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.ExtractorLink
@@ -39,7 +40,6 @@ class AnimexinSource : DonghuaSource() {
 
     override suspend fun getEpisodes(seriesUrl: String): List<Episode> {
         var doc = app.get(seriesUrl).document
-
         val seriesBreadcrumb = doc.selectFirst(".ts-breadcrumb li:nth-last-child(2) a")?.attr("href")
         if (!seriesBreadcrumb.isNullOrBlank() && seriesBreadcrumb != seriesUrl && seriesBreadcrumb.contains("/anime/")) {
             doc = app.get(seriesBreadcrumb).document
@@ -48,22 +48,13 @@ class AnimexinSource : DonghuaSource() {
         return doc.select("div.eplister li, ul.eplister li").mapNotNull { info ->
             val a = info.selectFirst("a") ?: return@mapNotNull null
             val epHref = fixUrlNull(a.attr("href")) ?: return@mapNotNull null
-
             val epText = info.selectFirst(".epl-num, .epl-title, .epnum, .epsname")?.text()?.trim() ?: ""
             val epNum = Regex("""\d+""").find(epText)?.value?.toIntOrNull()
-            
-            newEpisode(epHref) {
-                this.name = if (epNum != null) "Episode $epNum" else epText.ifBlank { a.text().trim() }
-                this.episode = epNum
-            }
+            newEpisode(epHref) { this.name = if (epNum != null) "Episode $epNum" else epText.ifBlank { a.text().trim() }; this.episode = epNum }
         }.reversed()
     }
 
-    override suspend fun loadLinks(
-        episodeData: String,
-        subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit
-    ): Boolean {
+    override suspend fun loadLinks(episodeData: String, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit): Boolean {
         val document = app.get(episodeData).document
         val extractedIframeUrls = ConcurrentHashMap.newKeySet<String>()
         var foundAny = false
@@ -81,18 +72,9 @@ class AnimexinSource : DonghuaSource() {
 
             try {
                 when {
-                    "rumble.com" in finalUrl || "rmbl.ws" in finalUrl -> {
-                        Rumble().getUrl(finalUrl, mainUrl, subtitleCallback, callback)
-                        foundAny = true
-                    }
-                    "ok.ru" in finalUrl || "odnoklassniki.ru" in finalUrl -> {
-                        OkRuCustom().getUrl(finalUrl, mainUrl, subtitleCallback, callback)
-                        foundAny = true
-                    }
-                    else -> {
-                        loadExtractor(finalUrl, referer = mainUrl, subtitleCallback, callback)
-                        foundAny = true
-                    }
+                    "rumble.com" in finalUrl || "rmbl.ws" in finalUrl -> { Rumble().getUrl(finalUrl, mainUrl, subtitleCallback, callback); foundAny = true }
+                    "ok.ru" in finalUrl || "odnoklassniki.ru" in finalUrl -> { OkRuCustom().getUrl(finalUrl, mainUrl, subtitleCallback, callback); foundAny = true }
+                    else -> { loadExtractor(finalUrl, referer = mainUrl, subtitleCallback, callback); foundAny = true }
                 }
             } catch (e: Exception) {}
         }
@@ -103,28 +85,17 @@ class AnimexinSource : DonghuaSource() {
                 async {
                     val rawData = server.attr("value").ifBlank { server.attr("data-em") }.ifBlank { server.attr("data-embed") }
                     if (rawData.isNotBlank()) {
-                        val decoded = try { 
-                            String(android.util.Base64.decode(rawData, android.util.Base64.DEFAULT)) 
-                        } catch (e: Exception) { rawData }
-                        
-                        val iframeSrc = if (decoded.contains("<iframe", ignoreCase = true)) {
-                            Jsoup.parse(decoded).selectFirst("iframe")?.attr("src")
-                        } else if (decoded.startsWith("http", ignoreCase = true) || decoded.startsWith("//")) {
-                            decoded
-                        } else null
-                        
+                        val decoded = try { String(Base64.decode(rawData, Base64.DEFAULT)) } catch (e: Exception) { rawData }
+                        val iframeSrc = if (decoded.contains("<iframe", ignoreCase = true)) Jsoup.parse(decoded).selectFirst("iframe")?.attr("src") else if (decoded.startsWith("http", ignoreCase = true) || decoded.startsWith("//")) decoded else null
                         if (!iframeSrc.isNullOrBlank()) invokeExtractor(iframeSrc)
                     }
                 }
             }.awaitAll()
 
-            // FIX: Use map { async { ... } }.awaitAll() instead of forEach for suspend functions
             document.select("iframe").map { iframe ->
                 async {
                     val src = iframe.attr("src").ifBlank { iframe.attr("data-src") }.ifBlank { iframe.attr("data-lazy-src") }
-                    if (src.isNotBlank() && !src.contains("youtube", true) && !src.contains("disqus", true)) {
-                        invokeExtractor(src)
-                    }
+                    if (src.isNotBlank() && !src.contains("youtube", true) && !src.contains("disqus", true)) invokeExtractor(src)
                 }
             }.awaitAll()
         }
@@ -134,17 +105,9 @@ class AnimexinSource : DonghuaSource() {
     private fun Element.toSearchResult(): SearchResponse? {
         val aTag = this.selectFirst("a") ?: return null
         val href = fixUrlNull(aTag.attr("href")) ?: return null
-        val title = this.selectFirst(".egghead .eggtitle")?.text()?.trim()
-            ?: this.selectFirst(".tt")?.ownText()?.trim()
-            ?: aTag.attr("title").trim()
-
+        val title = this.selectFirst(".egghead .eggtitle")?.text()?.trim() ?: this.selectFirst(".tt")?.ownText()?.trim() ?: aTag.attr("title").trim()
         val img = this.selectFirst("img")
-        val poster = img?.let {
-            it.attr("data-lazy-src").ifBlank { it.attr("data-src") }.ifBlank { it.attr("src") }
-        }
-
-        return newAnimeSearchResponse(title, href, TvType.Anime) {
-            this.posterUrl = fixUrlNull(poster)
-        }
+        val poster = img?.let { it.attr("data-lazy-src").ifBlank { it.attr("data-src") }.ifBlank { it.attr("src") } }
+        return newAnimeSearchResponse(title, href, TvType.Anime) { this.posterUrl = fixUrlNull(poster) }
     }
 }
