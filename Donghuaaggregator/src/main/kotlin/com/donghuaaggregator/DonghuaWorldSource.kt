@@ -13,8 +13,8 @@ import org.jsoup.nodes.Element
 
 class DonghuaWorldSource : DonghuaSource() {
     override var name = "DonghuaWorld"
-    override var requiresCloudflare = false
-    private val mainUrl = "https://donghuaworld.com"
+    override var mainUrl = "https://donghuaworld.com"
+    override val requiresCloudflare = false
 
     override suspend fun getLatest(page: Int): List<SearchResponse> {
         val url = if (page == 1) mainUrl else "$mainUrl/page/$page/"
@@ -53,7 +53,7 @@ class DonghuaWorldSource : DonghuaSource() {
         var found = false
 
         coroutineScope {
-            doc.select("div.server-item a").forEach { item ->
+            doc.select("div.server-item a").map { item ->
                 async {
                     val base64 = item.attr("data-hash")
                     if (base64.isNotBlank()) {
@@ -66,16 +66,18 @@ class DonghuaWorldSource : DonghuaSource() {
                         }
                     }
                 }
-            }
+            }.awaitAll()
 
-            doc.select("iframe[src]").forEach { iframe ->
-                val src = iframe.attr("abs:src")
-                if (src.isNotBlank() && !src.contains("youtube")) {
-                    if (src.contains("rumble")) Rumble().getUrl(src, mainUrl, subtitleCallback, callback)
-                    else loadExtractor(src, mainUrl, subtitleCallback, callback)
-                    found = true
+            doc.select("iframe[src]").map { iframe ->
+                async {
+                    val src = iframe.attr("abs:src")
+                    if (src.isNotBlank() && !src.contains("youtube")) {
+                        if (src.contains("rumble")) Rumble().getUrl(src, mainUrl, subtitleCallback, callback)
+                        else loadExtractor(src, mainUrl, subtitleCallback, callback)
+                        found = true
+                    }
                 }
-            }
+            }.awaitAll()
         }
         return found
     }
