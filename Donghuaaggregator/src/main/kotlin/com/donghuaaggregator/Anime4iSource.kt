@@ -14,8 +14,8 @@ import java.net.URLEncoder
 
 class Anime4iSource : DonghuaSource()
 {
-    override val name = "Anime4i"
-    override val requiresCloudflare = false
+    override var name = "Anime4i"
+    override var requiresCloudflare = false
     private val mainUrl = "https://anime4i.com"
 
     override suspend fun getLatest(page: Int): List<SearchResponse> {
