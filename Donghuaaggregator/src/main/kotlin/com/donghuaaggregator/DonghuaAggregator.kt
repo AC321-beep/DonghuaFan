@@ -4,7 +4,6 @@ import android.content.Context
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.lagradost.cloudstream3.*
-import com.lagradost.cloudstream3.utils.AppUtils
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.INFER_TYPE
 import com.lagradost.cloudstream3.utils.newExtractorLink
@@ -18,15 +17,24 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 
 data class UnifiedDonghuaData(
-    @JsonProperty("title") val title: String, 
-    @JsonProperty("poster") val poster: String?, 
-    @JsonProperty("sources") val sources: Map<String, String>
+    @JsonProperty("title") val title: String = "", 
+    @JsonProperty("poster") val poster: String? = null, 
+    @JsonProperty("sources") val sources: Map<String, String> = emptyMap()
 )
 
 data class UnifiedEpisodeData(
-    @JsonProperty("epNum") val epNum: Int, 
-    @JsonProperty("sources") val sources: Map<String, String>
+    @JsonProperty("epKey") val epKey: String = "", 
+    @JsonProperty("sources") val sources: Map<String, String> = emptyMap()
 )
+
+object DhLogger {
+    fun d(tag: String, msg: String) {
+        val prefs = CommonActivity.activity?.getSharedPreferences("donghua_sources_prefs", Context.MODE_PRIVATE)
+        if (prefs?.getBoolean("enable_verbose_logging", false) == true) {
+            android.util.Log.d("DhAggregator", "[$tag] $msg")
+        }
+    }
+}
 
 class DonghuaAggregator : MainAPI() {
     override var mainUrl = "https://donghua-aggregator.local"
@@ -53,7 +61,13 @@ class DonghuaAggregator : MainAPI() {
         return allSources.filter { prefs.getBoolean("enable_source_${it.name}", defaults.contains(it.name)) }
     }
 
-    override val mainPage = mainPageOf("latest" to "Latest Releases", "popular" to "Popular Today")
+    override val mainPage = mainPageOf(
+        "trending" to "Trending",
+        "latest" to "Latest Releases",
+        "popular" to "Popular Today",
+        "movies" to "Movies",
+        "completed" to "Completed"
+    )
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val sourcesToScrape = getActiveSources()
@@ -65,14 +79,23 @@ class DonghuaAggregator : MainAPI() {
         coroutineScope {
             sourcesToScrape.map { source ->
                 async {
+                    val start = System.currentTimeMillis()
                     withTimeoutOrNull(if (source.requiresCloudflare) 15_000L else 8_000L) {
-                        val items = if (request.data == "latest") source.getLatest(page) else source.getPopular(page)
+                        val items = when(request.data) {
+                            "trending" -> source.getTrending(page)
+                            "latest" -> source.getLatest(page)
+                            "popular" -> source.getPopular(page)
+                            "movies" -> source.getMovies(page)
+                            "completed" -> source.getCompleted(page)
+                            else -> source.getLatest(page)
+                        }
                         items.forEach { card ->
                             val clean = normalizeTitle(card.name)
                             firstCards.putIfAbsent(clean, card)
                             resultsMap.getOrPut(clean) { ConcurrentHashMap() }[source.name] = card.url
                         }
-                    }
+                        DhLogger.d(source.name, "Fetched ${request.data} in ${System.currentTimeMillis() - start}ms")
+                    } ?: DhLogger.d(source.name, "TIMEOUT: Failed to fetch ${request.data}")
                 }
             }.awaitAll()
         }
@@ -92,13 +115,15 @@ class DonghuaAggregator : MainAPI() {
         coroutineScope {
             getActiveSources().map { source ->
                 async {
+                    val start = System.currentTimeMillis()
                     withTimeoutOrNull(if (source.requiresCloudflare) 15_000L else 10_000L) {
                         source.search(query).forEach { card ->
                             val clean = normalizeTitle(card.name)
                             firstCards.putIfAbsent(clean, card)
                             resultsMap.getOrPut(clean) { ConcurrentHashMap() }[source.name] = card.url
                         }
-                    }
+                        DhLogger.d(source.name, "Search completed in ${System.currentTimeMillis() - start}ms")
+                    } ?: DhLogger.d(source.name, "TIMEOUT: Search failed.")
                 }
             }.awaitAll()
         }
@@ -111,29 +136,40 @@ class DonghuaAggregator : MainAPI() {
     }
 
     override suspend fun load(url: String): LoadResponse {
-        val data = AppUtils.parseJson<UnifiedDonghuaData>(url)
+        val data = jsonMapper.readValue(url, UnifiedDonghuaData::class.java)
         val activeSources = getActiveSources()
-        val episodeMap = ConcurrentHashMap<Int, MutableMap<String, String>>()
-        val epMetadata = ConcurrentHashMap<Int, Episode>()
+        val episodeMap = ConcurrentHashMap<String, MutableMap<String, String>>()
+        val epMetadata = ConcurrentHashMap<String, Episode>()
 
         coroutineScope {
             data.sources.mapNotNull { (sourceName, seriesUrl) ->
                 val source = activeSources.find { it.name == sourceName } ?: return@mapNotNull null
                 async {
+                    val start = System.currentTimeMillis()
                     withTimeoutOrNull(if (source.requiresCloudflare) 15_000L else 8_000L) {
                         source.getEpisodes(seriesUrl).forEach { ep ->
-                            val epNum = ep.episode ?: return@forEach
-                            epMetadata.putIfAbsent(epNum, ep)
-                            episodeMap.getOrPut(epNum) { ConcurrentHashMap() }[source.name] = ep.data
+                            val epKey = getEpKey(ep)
+                            epMetadata.putIfAbsent(epKey, ep)
+                            episodeMap.getOrPut(epKey) { ConcurrentHashMap() }[source.name] = ep.data
                         }
-                    }
+                        DhLogger.d(source.name, "Loaded episodes in ${System.currentTimeMillis() - start}ms")
+                    } ?: DhLogger.d(source.name, "TIMEOUT: Failed to load episodes.")
                 }
             }.awaitAll()
         }
 
-        val unifiedEpisodes = epMetadata.keys.sortedDescending().mapNotNull { epNum ->
-            val epSources = episodeMap[epNum] ?: return@mapNotNull null
-            epMetadata[epNum]!!.apply { this.data = jsonMapper.writeValueAsString(UnifiedEpisodeData(epNum, epSources)) }
+        // Sort by parsed integer first, falling back to parsed Date (yyyy-mm-dd), then string title
+        val unifiedEpisodes = epMetadata.values.sortedWith(Comparator { a, b ->
+            if (a.episode != null && b.episode != null) return@Comparator b.episode!!.compareTo(a.episode!!)
+            val dateRegex = Regex("""(\d{4}-\d{2}-\d{2})""")
+            val dateA = dateRegex.find(a.name ?: "")?.value
+            val dateB = dateRegex.find(b.name ?: "")?.value
+            if (dateA != null && dateB != null) return@Comparator dateB.compareTo(dateA)
+            return@Comparator (b.name ?: "").compareTo(a.name ?: "")
+        }).mapNotNull { ep ->
+            val key = getEpKey(ep)
+            val epSources = episodeMap[key] ?: return@mapNotNull null
+            ep.apply { this.data = jsonMapper.writeValueAsString(UnifiedEpisodeData(key, epSources)) }
         }
 
         return newAnimeLoadResponse(data.title, url, TvType.Anime) {
@@ -143,7 +179,7 @@ class DonghuaAggregator : MainAPI() {
     }
 
     override suspend fun loadLinks(data: String, isCasting: Boolean, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit): Boolean {
-        val epData = AppUtils.parseJson<UnifiedEpisodeData>(data)
+        val epData = jsonMapper.readValue(data, UnifiedEpisodeData::class.java)
         val activeSources = getActiveSources()
         var foundAny = false
 
@@ -155,15 +191,16 @@ class DonghuaAggregator : MainAPI() {
                 
                 jobs.add(async {
                     val innerScope = this
+                    val start = System.currentTimeMillis()
                     withTimeoutOrNull(if (source.requiresCloudflare) 25_000L else 15_000L) {
                         
                         val taggedCallback: (ExtractorLink) -> Unit = { link ->
-                            // FIX: Launch a child coroutine to safely execute the suspend function
                             innerScope.launch {
+                                // Injecting source tag into BOTH source and name ensures Cloudstream UI displays it
                                 callback(
                                     newExtractorLink(
+                                        "[$sourceName] ${link.source}", 
                                         "[$sourceName] ${link.name}", 
-                                        link.source, 
                                         link.url, 
                                         link.type ?: INFER_TYPE
                                     ) {
@@ -173,16 +210,27 @@ class DonghuaAggregator : MainAPI() {
                                         this.extractorData = link.extractorData
                                     }
                                 )
+                                DhLogger.d(sourceName, "Generated stream: ${link.name}")
                             }
                         }
                         
                         if (source.loadLinks(episodeUrl, subtitleCallback, taggedCallback)) foundAny = true
-                    }
+                        DhLogger.d(sourceName, "Extracted links in ${System.currentTimeMillis() - start}ms")
+                    } ?: DhLogger.d(sourceName, "TIMEOUT: Failed to extract links.")
                 })
             }
             jobs.awaitAll()
         }
         return foundAny
+    }
+
+    private fun getEpKey(ep: Episode): String {
+        ep.episode?.let { return it.toString() }
+        val dateMatch = Regex("""(\d{4}-\d{2}-\d{2})""").find(ep.name ?: "")
+        if (dateMatch != null) return dateMatch.groupValues[1]
+        val epNumMatch = Regex("""(?i)(?:ep|episode)\s*(\d+)""").find(ep.name ?: "")
+        if (epNumMatch != null) return epNumMatch.groupValues[1]
+        return ep.name?.lowercase()?.trim() ?: "unknown"
     }
 
     private fun normalizeTitle(title: String) = title.lowercase().replace(Regex("(?i)season\\s*\\d+"), "").replace(Regex("(?i)part\\s*\\d+"), "").replace(Regex("(?i)episode\\s*\\d+"), "").replace(Regex("[^a-z0-9]"), "").trim()
