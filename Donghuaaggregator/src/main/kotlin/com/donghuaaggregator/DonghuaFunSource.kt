@@ -13,8 +13,8 @@ import java.net.URLDecoder
 
 class DonghuaFunSource : DonghuaSource() {
     override var name = "Donghuafun (4K)"
-    override var requiresCloudflare = false
-    private val mainUrl = "https://donghuafun.com"
+    override var mainUrl = "https://donghuafun.com"
+    override val requiresCloudflare = false
 
     override suspend fun getLatest(page: Int): List<SearchResponse> {
         val url = if (page == 1) "$mainUrl/index.php/vod/show/id/20/by/time.html" else "$mainUrl/index.php/vod/show/id/20/by/time/page/$page.html"
