@@ -12,8 +12,8 @@ import java.net.URLEncoder
 
 class LmanimeSource : DonghuaSource() {
     override var name = "LMANIME"
-    override var requiresCloudflare = false
-    private val mainUrl = "https://lmanime.com"
+    override var mainUrl = "https://lmanime.com"
+    override val requiresCloudflare = false
 
     override suspend fun getLatest(page: Int): List<SearchResponse> {
         val url = if (page == 1) "$mainUrl/" else "$mainUrl/page/$page/"
