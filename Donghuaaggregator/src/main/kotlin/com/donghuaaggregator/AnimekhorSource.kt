@@ -14,8 +14,8 @@ import java.net.URLEncoder
 
 class AnimekhorSource : DonghuaSource() {
     override var name = "AnimeKhor"
-    override var requiresCloudflare = true
-    private val mainUrl = "https://animekhor.org"
+    override var mainUrl = "https://animekhor.org"
+    override val requiresCloudflare = true
 
     override suspend fun getLatest(page: Int): List<SearchResponse> {
         val url = if (page == 1) "$mainUrl/anime/?status=ongoing&type=&order=update" else "$mainUrl/anime/?status=ongoing&type=&order=update&page=$page"
@@ -44,10 +44,7 @@ class AnimekhorSource : DonghuaSource() {
             val href = info.selectFirst("a")?.attr("href") ?: return@mapNotNull null
             val epText = info.selectFirst(".epl-title")?.text() ?: info.selectFirst("a span")?.text() ?: ""
             val parsedEp = if (epText.contains("-")) epText.substringAfter("-").substringBeforeLast("-").trim() else epText.trim()
-            
-            newEpisode(href) {
-                this.name = parsedEp.takeIf { it.isNotEmpty() } ?: epText
-            }
+            newEpisode(href) { this.name = parsedEp.takeIf { it.isNotEmpty() } ?: epText }
         }.reversed()
     }
 
@@ -65,17 +62,13 @@ class AnimekhorSource : DonghuaSource() {
                 OkRuCustom().getUrl("https://ok.ru/videoembed/$okId", mainUrl, subtitleCallback, callback)
                 found = true
             } else if (url.contains("p2pstream")) {
-                P2pstream().getUrl(url, mainUrl, subtitleCallback, callback)
-                found = true
+                P2pstream().getUrl(url, mainUrl, subtitleCallback, callback); found = true
             } else if (url.contains("abyssplayer") || url.contains("playhydrax")) {
-                AbyssPlayer().getUrl(url, mainUrl, subtitleCallback, callback)
-                found = true
+                AbyssPlayer().getUrl(url, mainUrl, subtitleCallback, callback); found = true
             } else if (url.contains("rumble.com")) {
-                Rumble().getUrl(url, mainUrl, subtitleCallback, callback)
-                found = true
+                Rumble().getUrl(url, mainUrl, subtitleCallback, callback); found = true
             } else {
-                loadExtractor(url, mainUrl, subtitleCallback, callback)
-                found = true
+                loadExtractor(url, mainUrl, subtitleCallback, callback); found = true
             }
         }
 
@@ -91,10 +84,12 @@ class AnimekhorSource : DonghuaSource() {
                 }
             }.awaitAll()
 
-            doc.select("iframe").forEach { iframe ->
-                val src = iframe.attr("src").ifBlank { iframe.attr("data-src") }
-                if (src.isNotBlank() && !src.contains("youtube", true)) invokeExtractor(src)
-            }
+            doc.select("iframe").map { iframe ->
+                async {
+                    val src = iframe.attr("src").ifBlank { iframe.attr("data-src") }
+                    if (src.isNotBlank() && !src.contains("youtube", true)) invokeExtractor(src)
+                }
+            }.awaitAll()
         }
         return found
     }
