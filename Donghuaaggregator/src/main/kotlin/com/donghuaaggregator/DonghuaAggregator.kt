@@ -6,8 +6,6 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.AppUtils
 import com.lagradost.cloudstream3.utils.ExtractorLink
-import com.lagradost.cloudstream3.utils.INFER_TYPE
-import com.lagradost.cloudstream3.utils.newExtractorLink
 import com.donghuaaggregator.sources.*
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
@@ -40,7 +38,6 @@ class DonghuaAggregator : MainAPI() {
         DongsubSource(), LmanimeSource(), LuciferDonghuaSource(), NarulDonghuaSource()
     )
 
-    // FIX: Natively instantiate the mapper to bypass Cloudstream's shifting utilities
     private val jsonMapper = ObjectMapper()
 
     init {
@@ -148,7 +145,6 @@ class DonghuaAggregator : MainAPI() {
         var foundAny = false
 
         coroutineScope {
-            // FIX: Replaced mapNotNull block with a safe standard loop to appease the coroutine compiler
             val jobs = mutableListOf<Deferred<Any?>>()
             
             for ((sourceName, episodeUrl) in epData.sources) {
@@ -156,14 +152,13 @@ class DonghuaAggregator : MainAPI() {
                 
                 jobs.add(async {
                     withTimeoutOrNull(if (source.requiresCloudflare) 25_000L else 15_000L) {
+                        
+                        // FIX: By leveraging Kotlin's data class .copy() method, 
+                        // we bypass the suspending `newExtractorLink` entirely.
                         val taggedCallback: (ExtractorLink) -> Unit = { link ->
-                            val taggedName = "[$sourceName] ${link.name}"
-                            callback(newExtractorLink(link.source, taggedName, link.url, link.type ?: INFER_TYPE) {
-                                this.referer = link.referer; this.quality = link.quality
-                                if (link.headers != null) this.headers = link.headers!!
-                                this.extractorData = link.extractorData
-                            })
+                            callback(link.copy(name = "[$sourceName] ${link.name}"))
                         }
+                        
                         if (source.loadLinks(episodeUrl, subtitleCallback, taggedCallback)) foundAny = true
                     }
                 })
