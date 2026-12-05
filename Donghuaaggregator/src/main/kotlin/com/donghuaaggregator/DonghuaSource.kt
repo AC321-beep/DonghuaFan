@@ -11,7 +11,7 @@ abstract class DonghuaSource : MainAPI() {
     abstract suspend fun getLatest(page: Int): List<SearchResponse>
     abstract suspend fun getPopular(page: Int): List<SearchResponse>
     
-    // Open modifiers allow fallback to empty lists if the scraper hasn't implemented them yet
+    // Defaulting to empty lists allows scrapers to safely ignore categories they don't support
     open suspend fun getTrending(page: Int): List<SearchResponse> = emptyList()
     open suspend fun getMovies(page: Int): List<SearchResponse> = emptyList()
     open suspend fun getCompleted(page: Int): List<SearchResponse> = emptyList()
