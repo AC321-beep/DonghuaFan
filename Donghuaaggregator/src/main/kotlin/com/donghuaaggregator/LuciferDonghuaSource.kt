@@ -13,8 +13,8 @@ import org.jsoup.nodes.Element
 import java.net.URLDecoder
 
 class LuciferDonghuaSource : DonghuaSource() {
-    override val name = "Lucifer Donghua"
-    override val requiresCloudflare = false
+    override var name = "Lucifer Donghua"
+    override var requiresCloudflare = false
     private val mainUrl = "https://luciferdonghua.in"
 
     override suspend fun getLatest(page: Int): List<SearchResponse> {
