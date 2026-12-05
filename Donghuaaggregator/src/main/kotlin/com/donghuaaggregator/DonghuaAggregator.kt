@@ -66,7 +66,8 @@ class DonghuaAggregator : MainAPI() {
 
         val merged = firstCards.mapNotNull { (clean, card) ->
             val srcMap = resultsMap[clean] ?: return@mapNotNull null
-            val data = AppUtils.toJson(UnifiedDonghuaData(clean, card.posterUrl, srcMap))
+            // FIX: Replaced AppUtils.toJson with AppUtils.mapper.writeValueAsString
+            val data = AppUtils.mapper.writeValueAsString(UnifiedDonghuaData(clean, card.posterUrl, srcMap))
             newAnimeSearchResponse(card.name, data, TvType.Anime) { this.posterUrl = card.posterUrl }
         }
         return newHomePageResponse(request.name, merged)
@@ -92,7 +93,8 @@ class DonghuaAggregator : MainAPI() {
 
         return firstCards.mapNotNull { (clean, card) ->
             val srcMap = resultsMap[clean] ?: return@mapNotNull null
-            val data = AppUtils.toJson(UnifiedDonghuaData(clean, card.posterUrl, srcMap))
+            // FIX: Replaced AppUtils.toJson with AppUtils.mapper.writeValueAsString
+            val data = AppUtils.mapper.writeValueAsString(UnifiedDonghuaData(clean, card.posterUrl, srcMap))
             newAnimeSearchResponse(card.name, data, TvType.Anime) { this.posterUrl = card.posterUrl }
         }
     }
@@ -120,7 +122,8 @@ class DonghuaAggregator : MainAPI() {
 
         val unifiedEpisodes = epMetadata.keys.sortedDescending().mapNotNull { epNum ->
             val epSources = episodeMap[epNum] ?: return@mapNotNull null
-            epMetadata[epNum]!!.apply { this.data = AppUtils.toJson(UnifiedEpisodeData(epNum, epSources)) }
+            // FIX: Replaced AppUtils.toJson with AppUtils.mapper.writeValueAsString
+            epMetadata[epNum]!!.apply { this.data = AppUtils.mapper.writeValueAsString(UnifiedEpisodeData(epNum, epSources)) }
         }
 
         return newAnimeLoadResponse(data.title, url, TvType.Anime) {
@@ -135,8 +138,9 @@ class DonghuaAggregator : MainAPI() {
         var foundAny = false
 
         coroutineScope {
-            epData.sources.mapNotNull { (sourceName, episodeUrl) ->
-                val source = activeSources.find { it.name == sourceName } ?: return@mapNotNull null
+            // FIX: Replaced mapNotNull with map to allow suspend function execution, then filtered nulls
+            epData.sources.map { (sourceName, episodeUrl) ->
+                val source = activeSources.find { it.name == sourceName } ?: return@map null
                 async {
                     withTimeoutOrNull(if (source.requiresCloudflare) 25_000L else 15_000L) {
                         val taggedCallback: (ExtractorLink) -> Unit = { link ->
@@ -150,7 +154,7 @@ class DonghuaAggregator : MainAPI() {
                         if (source.loadLinks(episodeUrl, subtitleCallback, taggedCallback)) foundAny = true
                     }
                 }
-            }.awaitAll()
+            }.filterNotNull().awaitAll()
         }
         return foundAny
     }
