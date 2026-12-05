@@ -26,6 +26,11 @@ class DonghuaFunSource : DonghuaSource() {
         return app.get(url).document.select("a[href*='/vod/detail/id/']").mapNotNull { it.toSearchResult() }
     }
 
+    override suspend fun getTrending(page: Int): List<SearchResponse> {
+        val url = if (page == 1) "$mainUrl/index.php/vod/show/id/20/by/score.html" else "$mainUrl/index.php/vod/show/id/20/by/score/page/$page.html"
+        return app.get(url).document.select("a[href*='/vod/detail/id/']").mapNotNull { it.toSearchResult() }
+    }
+
     override suspend fun search(query: String): List<SearchResponse> {
         val doc = app.get("$mainUrl/index.php/vod/search/wd/$query.html").document
         return doc.select("a[href*='/vod/detail/id/']").mapNotNull { it.toSearchResult() }
