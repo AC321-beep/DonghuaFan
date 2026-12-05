@@ -6,11 +6,14 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.AppUtils
 import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.utils.INFER_TYPE
+import com.lagradost.cloudstream3.utils.newExtractorLink
 import com.donghuaaggregator.sources.*
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 
@@ -151,12 +154,26 @@ class DonghuaAggregator : MainAPI() {
                 val source = activeSources.find { it.name == sourceName } ?: continue
                 
                 jobs.add(async {
+                    val innerScope = this
                     withTimeoutOrNull(if (source.requiresCloudflare) 25_000L else 15_000L) {
                         
-                        // FIX: By leveraging Kotlin's data class .copy() method, 
-                        // we bypass the suspending `newExtractorLink` entirely.
                         val taggedCallback: (ExtractorLink) -> Unit = { link ->
-                            callback(link.copy(name = "[$sourceName] ${link.name}"))
+                            // FIX: Launch a child coroutine to safely execute the suspend function
+                            innerScope.launch {
+                                callback(
+                                    newExtractorLink(
+                                        "[$sourceName] ${link.name}", 
+                                        link.source, 
+                                        link.url, 
+                                        link.type ?: INFER_TYPE
+                                    ) {
+                                        this.referer = link.referer
+                                        this.quality = link.quality
+                                        if (link.headers != null) this.headers = link.headers!!
+                                        this.extractorData = link.extractorData
+                                    }
+                                )
+                            }
                         }
                         
                         if (source.loadLinks(episodeUrl, subtitleCallback, taggedCallback)) foundAny = true
