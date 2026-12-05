@@ -28,6 +28,24 @@ class DonghuaWorldSource : DonghuaSource() {
         return doc.select("article.bs").filter { el -> el.parents().none { it.id() == "sidebar" } }.mapNotNull { it.toSearchResult() }
     }
 
+    override suspend fun getTrending(page: Int): List<SearchResponse> {
+        val url = if (page == 1) "$mainUrl/anime/?order=trending" else "$mainUrl/anime/page/$page/?order=trending"
+        val doc = app.get(url).document
+        return doc.select("article.bs").filter { el -> el.parents().none { it.id() == "sidebar" } }.mapNotNull { it.toSearchResult() }
+    }
+
+    override suspend fun getMovies(page: Int): List<SearchResponse> {
+        val url = if (page == 1) "$mainUrl/anime/?type=movie&order=update" else "$mainUrl/anime/page/$page/?type=movie&order=update"
+        val doc = app.get(url).document
+        return doc.select("article.bs").filter { el -> el.parents().none { it.id() == "sidebar" } }.mapNotNull { it.toSearchResult() }
+    }
+
+    override suspend fun getCompleted(page: Int): List<SearchResponse> {
+        val url = if (page == 1) "$mainUrl/anime/?status=completed&order=update" else "$mainUrl/anime/page/$page/?status=completed&order=update"
+        val doc = app.get(url).document
+        return doc.select("article.bs").filter { el -> el.parents().none { it.id() == "sidebar" } }.mapNotNull { it.toSearchResult() }
+    }
+
     override suspend fun search(query: String): List<SearchResponse> {
         val doc = app.get("$mainUrl/?s=${query.replace(" ", "+")}").document
         return doc.select("article.bs").filter { el -> el.parents().none { it.id() == "sidebar" } }.mapNotNull { it.toSearchResult() }
