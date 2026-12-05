@@ -27,6 +27,21 @@ class LuciferDonghuaSource : DonghuaSource() {
         return app.get(url).document.select("article.bs").mapNotNull { it.toSearchResult() }
     }
 
+    override suspend fun getTrending(page: Int): List<SearchResponse> {
+        val url = if (page == 1) "$mainUrl/anime/?order=trending" else "$mainUrl/anime/page/$page/?order=trending"
+        return app.get(url).document.select("article.bs").mapNotNull { it.toSearchResult() }
+    }
+
+    override suspend fun getMovies(page: Int): List<SearchResponse> {
+        val url = if (page == 1) "$mainUrl/anime/?type=movie&order=update" else "$mainUrl/anime/page/$page/?type=movie&order=update"
+        return app.get(url).document.select("article.bs").mapNotNull { it.toSearchResult() }
+    }
+
+    override suspend fun getCompleted(page: Int): List<SearchResponse> {
+        val url = if (page == 1) "$mainUrl/anime/?status=completed&order=update" else "$mainUrl/anime/page/$page/?status=completed&order=update"
+        return app.get(url).document.select("article.bs").mapNotNull { it.toSearchResult() }
+    }
+
     override suspend fun search(query: String): List<SearchResponse> {
         val doc = app.get(if (query.isNotBlank()) "$mainUrl/?s=$query" else "$mainUrl/").document
         return doc.select("article.bs").mapNotNull { it.toSearchResult() }
