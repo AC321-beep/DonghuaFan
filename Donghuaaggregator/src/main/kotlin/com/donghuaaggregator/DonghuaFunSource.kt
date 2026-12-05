@@ -12,8 +12,8 @@ import org.jsoup.nodes.Element
 import java.net.URLDecoder
 
 class DonghuaFunSource : DonghuaSource() {
-    override val name = "Donghuafun (4K)"
-    override val requiresCloudflare = false
+    override var name = "Donghuafun (4K)"
+    override var requiresCloudflare = false
     private val mainUrl = "https://donghuafun.com"
 
     override suspend fun getLatest(page: Int): List<SearchResponse> {
