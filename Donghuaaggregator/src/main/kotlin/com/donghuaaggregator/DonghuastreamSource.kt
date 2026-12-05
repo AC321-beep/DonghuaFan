@@ -14,8 +14,8 @@ import java.net.URLEncoder
 
 class DonghuastreamSource : DonghuaSource() {
     override var name = "DonghuaStream"
-    override var requiresCloudflare = false
-    private val mainUrl = "https://donghuastream.org"
+    override var mainUrl = "https://donghuastream.org"
+    override val requiresCloudflare = false
 
     override suspend fun getLatest(page: Int): List<SearchResponse> {
         val url = if (page == 1) "$mainUrl/anime/?status=&type=&order=update" else "$mainUrl/anime/?status=&type=&order=update&page=$page"
@@ -50,7 +50,7 @@ class DonghuastreamSource : DonghuaSource() {
         var found = false
 
         coroutineScope {
-            doc.select("option[data-index]").forEach { option ->
+            doc.select("option[data-index]").map { option ->
                 async {
                     val base64 = option.attr("value")
                     if (base64.isNotBlank()) {
@@ -64,16 +64,18 @@ class DonghuastreamSource : DonghuaSource() {
                         }
                     }
                 }
-            }
+            }.awaitAll()
 
-            doc.select(".player-area iframe").forEach { iframe ->
-                val src = iframe.attr("src")
-                if (src.isNotBlank() && !src.contains("youtube")) {
-                    val fixedUrl = if (src.startsWith("//")) "https:$src" else src
-                    loadExtractor(fixedUrl, mainUrl, subtitleCallback, callback)
-                    found = true
+            doc.select(".player-area iframe").map { iframe ->
+                async {
+                    val src = iframe.attr("src")
+                    if (src.isNotBlank() && !src.contains("youtube")) {
+                        val fixedUrl = if (src.startsWith("//")) "https:$src" else src
+                        loadExtractor(fixedUrl, mainUrl, subtitleCallback, callback)
+                        found = true
+                    }
                 }
-            }
+            }.awaitAll()
         }
         return found
     }
