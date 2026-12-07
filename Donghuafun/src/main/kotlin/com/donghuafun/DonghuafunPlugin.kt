@@ -29,21 +29,20 @@ object DonghuafunLogger {
             .edit()
             .putBoolean(KEY_VERBOSE, enabled)
             .apply()
-        Log.i(TAG, "Verbose logging ${if (enabled) "ENABLED" else "DISABLED"}")
+        Log.e(TAG, "Verbose logging ${if (enabled) "ENABLED" else "DISABLED"}")
     }
 
     fun d(msg: String) {
-        if (isVerbose) Log.d(TAG, msg)
+        // Outputting as Error (E) so it easily bypasses strict Logcat filters
+        if (isVerbose) Log.e(TAG, msg)
     }
 
     fun w(msg: String) {
-        if (isVerbose) Log.w(TAG, msg)
+        if (isVerbose) Log.e(TAG, "[WARN] $msg")
     }
 
     fun e(msg: String, tr: Throwable? = null) {
-        if (isVerbose) {
-            if (tr != null) Log.e(TAG, msg, tr) else Log.e(TAG, msg)
-        }
+        if (tr != null) Log.e(TAG, msg, tr) else Log.e(TAG, msg)
     }
 }
 
@@ -71,10 +70,7 @@ class DonghuafunPlugin : Plugin() {
             }
         }
 
-        // Register provider
         registerMainAPI(DonghuaFunProvider())
-
-        // Only DonghuaFunExtractor is resolved via loadExtractor()
         registerExtractorAPI(DonghuaFunExtractor())
     }
 }
