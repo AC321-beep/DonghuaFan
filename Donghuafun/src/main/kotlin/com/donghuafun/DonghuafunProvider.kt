@@ -683,7 +683,7 @@ class DonghuaFunProvider : MainAPI() {
         }
     }
 
-    private suspend fun resolveApiValue(
+  private suspend fun resolveApiValue(
         from: String,
         value: String,
         playUrl: String,
@@ -701,32 +701,41 @@ class DonghuaFunProvider : MainAPI() {
                     value.startsWith("http") -> value
                     else -> "https://www.dailymotion.com/video/$value"
                 }
+                DonghuafunLogger.d("[LoadLinks:API] -> Dailymotion extractor: $normalized")
                 withTimeoutOrNull(EXTRACTOR_TIMEOUT_MS) {
                     loadExtractor(normalized, mainUrl, subtitleCallback, callback)
                 }
             }
 
+            // FIX: If the server is explicitly marked as Rumble, construct the URL even if it's just a bare ID
             fromLc.contains("rumble") || value.contains("rumble.com", ignoreCase = true) -> {
                 val rumbleUrl = if (value.startsWith("http")) value else "https://rumble.com/embed/$value"
+                DonghuafunLogger.d("[LoadLinks:API] -> Rumble extractor: $rumbleUrl")
                 withTimeoutOrNull(EXTRACTOR_TIMEOUT_MS) {
-                    // Handled directly natively via Rumble class logic natively inside CloudStream framework
-                    loadExtractor(rumbleUrl, referer, subtitleCallback, callback)
+                    Rumble().getUrl(rumbleUrl, referer, subtitleCallback, callback)
                 }
             }
 
             value.contains(".m3u8", ignoreCase = true) -> {
                 val extractorUrl = if (value.startsWith("http")) "https://play.donghuafun.com/m3u8/?url=$value" else value
+                DonghuafunLogger.d("[LoadLinks:API] -> M3U8 extractor: $extractorUrl")
                 withTimeoutOrNull(EXTRACTOR_TIMEOUT_MS) {
                     loadExtractor(extractorUrl, "https://donghuafun.com/", subtitleCallback, callback)
                 }
             }
 
             value.startsWith("http") -> {
+                DonghuafunLogger.d("[LoadLinks:API] -> Generic loadExtractor: $value")
                 withTimeoutOrNull(EXTRACTOR_TIMEOUT_MS) {
                     loadExtractor(value, referer, subtitleCallback, callback)
                 }
             }
+
+            else -> {
+                DonghuafunLogger.d("[LoadLinks:API] -> Bare ID '$value' (from='$from') unhandled directly, triggering play-page fallback")
+            }
         }
+    }
     }
 
     @Suppress("DEPRECATION", "DEPRECATION_ERROR")
