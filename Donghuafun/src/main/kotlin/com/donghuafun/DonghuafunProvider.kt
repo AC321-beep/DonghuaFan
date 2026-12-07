@@ -118,7 +118,6 @@ class DonghuaFunProvider : MainAPI() {
             "movie", "film", "剧场版", "电影", "劇場版", "映画"
         )
         
-        // Accurate filtering for things mistakenly marked "Coming Soon" when they have actually started
         private val RE_STARTED_REMARK = Regex("""\b(?:ep|episode)\s*0*[1-9]\d*\b""", RegexOption.IGNORE_CASE)
         private val RE_TRAILER_LABEL = Regex("""\b(?:trailer|preview|teaser|pv|mv|coming\s*soon)\b""", RegexOption.IGNORE_CASE)
 
@@ -210,15 +209,20 @@ class DonghuaFunProvider : MainAPI() {
         val rawPlayUrl = item.vodPlayUrl.orEmpty()
         if (rawPlayUrl.isBlank()) return false
         val hasUpcomingStatus = TRAILER_KEYWORDS.any { statusText.contains(it, ignoreCase = true) }
+        
         return rawPlayUrl.split(SERVER_SEP).any { serverBlock ->
-            serverBlock.split("#").any { raw ->
-                if (raw.isBlank()) return@any false
+            serverBlock.split("#").any inner@{ raw ->
+                if (raw.isBlank()) return@inner false
                 val dollar = raw.indexOf('$')
                 val label = if (dollar >= 0) raw.substring(0, dollar).trim() else ""
                 val value = (if (dollar >= 0) raw.substring(dollar + 1) else raw).trim()
-                if (value.isEmpty()) return@any false
+                if (value.isEmpty()) return@inner false
 
-                if (label.isNotEmpty()) !RE_TRAILER_LABEL.containsMatchIn(label) else !hasUpcomingStatus
+                if (label.isNotEmpty()) {
+                    !RE_TRAILER_LABEL.containsMatchIn(label)
+                } else {
+                    !hasUpcomingStatus
+                }
             }
         }
     }
@@ -299,7 +303,6 @@ class DonghuaFunProvider : MainAPI() {
         }
 
         return numbers.map { (number, entries) ->
-            // Injects valid scheme prefix so newEpisode logic doesn't corrupt it
             newEpisode("$mainUrl/$API_DATA_PREFIX" + entries.joinToString(",,")) {
                 this.name = labels[number] ?: "Episode $number"
                 this.episode = number
@@ -604,7 +607,6 @@ class DonghuaFunProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        // Strip out the scheme/host that CloudStream may have prepended
         val cleanData = data.removePrefix("$mainUrl/").removePrefix("/")
         val isApiData = cleanData.startsWith(API_DATA_PREFIX)
         
@@ -683,7 +685,7 @@ class DonghuaFunProvider : MainAPI() {
         }
     }
 
-  private suspend fun resolveApiValue(
+    private suspend fun resolveApiValue(
         from: String,
         value: String,
         playUrl: String,
@@ -707,7 +709,6 @@ class DonghuaFunProvider : MainAPI() {
                 }
             }
 
-            // FIX: If the server is explicitly marked as Rumble, construct the URL even if it's just a bare ID
             fromLc.contains("rumble") || value.contains("rumble.com", ignoreCase = true) -> {
                 val rumbleUrl = if (value.startsWith("http")) value else "https://rumble.com/embed/$value"
                 DonghuafunLogger.d("[LoadLinks:API] -> Rumble extractor: $rumbleUrl")
@@ -735,7 +736,6 @@ class DonghuaFunProvider : MainAPI() {
                 DonghuafunLogger.d("[LoadLinks:API] -> Bare ID '$value' (from='$from') unhandled directly, triggering play-page fallback")
             }
         }
-    }
     }
 
     @Suppress("DEPRECATION", "DEPRECATION_ERROR")
@@ -825,8 +825,9 @@ class DonghuaFunProvider : MainAPI() {
             }
             rawUrl.contains("rumble.com", ignoreCase = true) || from.contains("rumble", ignoreCase = true) -> {
                 val finalRumbleUrl = if (rawUrl.startsWith("http")) rawUrl else "https://rumble.com/embed/$rawUrl"
+                DonghuafunLogger.d("[LoadLinks:HTML] -> Rumble extractor: $finalRumbleUrl")
                 withTimeoutOrNull(EXTRACTOR_TIMEOUT_MS) {
-                    loadExtractor(finalRumbleUrl, detailPageUrl, subCallback, collectionCallback)
+                    Rumble().getUrl(finalRumbleUrl, detailPageUrl, subCallback, collectionCallback)
                 }
             }
             isM3u8 -> {
