@@ -74,9 +74,7 @@ class DonghuafunPlugin : Plugin() {
         // Register provider
         registerMainAPI(DonghuaFunProvider())
 
-        // Register custom extractors
+        // Only DonghuaFunExtractor is resolved via loadExtractor()
         registerExtractorAPI(DonghuaFunExtractor())
-        registerExtractorAPI(GanjingWorld())
-        registerExtractorAPI(Rumble())
     }
 }
