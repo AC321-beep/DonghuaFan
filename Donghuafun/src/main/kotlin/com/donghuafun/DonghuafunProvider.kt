@@ -118,7 +118,10 @@ class DonghuaFunProvider : MainAPI() {
         private val MOVIE_KEYWORDS = listOf(
             "movie", "film", "剧场版", "电影", "劇場版", "映画"
         )
-        private val RE_STARTED_REMARK = Regex("""\b(?:ep|episode)\s*0*[1-9]\d*\b""", RegexOption.IGNORE_CASE)
+        
+        // Expanded to safely catch "Update to 01", "Updated to 1", "EP 1", "1 Episode", and Chinese markers.
+        private val RE_STARTED_REMARK = Regex("""\b(?:ep|episode|update(?:d)?\s*to)\s*0*[1-9]\d*\b|\b[1-9]\d*\s*episodes?\b|第\s*\d+\s*[集话話]""", RegexOption.IGNORE_CASE)
+        private val RE_TRAILER_LABEL = Regex("""\b(?:trailer|preview|teaser|pv|mv|coming\s*soon)\b""", RegexOption.IGNORE_CASE)
 
         private val mainPageCache =
             ConcurrentHashMap<String, Pair<List<CachedCard>, Long>>()
@@ -146,7 +149,7 @@ class DonghuaFunProvider : MainAPI() {
         val text = withTimeoutOrNull(API_TIMEOUT_MS) {
             try {
                 app.get(
-                    "$mainUrl$API_PATH?$query",
+                    requestUrl,
                     headers = mapOf(
                         "User-Agent" to USER_AGENT,
                         "Accept" to "application/json, text/plain, */*",
@@ -204,10 +207,39 @@ class DonghuaFunProvider : MainAPI() {
         }
     }
 
+    /** 
+     * Reads the backend API playlist to guarantee accuracy. 
+     * If the show has actual episodes (not just "Trailer"), it cannot be "Coming Soon". 
+     */
+    private fun hasStartedEpisodes(item: VodItem): Boolean {
+        val rawPlayUrl = item.vodPlayUrl.orEmpty()
+        if (rawPlayUrl.isBlank()) return false
+        
+        return rawPlayUrl.split(SERVER_SEP).any { serverBlock ->
+            serverBlock.split("#").any inner@{ raw ->
+                if (raw.isBlank()) return@inner false
+                val dollar = raw.indexOf('$')
+                val label = if (dollar >= 0) raw.substring(0, dollar).trim() else ""
+                
+                if (label.isNotEmpty()) {
+                    !RE_TRAILER_LABEL.containsMatchIn(label)
+                } else {
+                    true
+                }
+            }
+        }
+    }
+
     private fun isUpcoming(item: VodItem): Boolean {
         val remarks = item.vodRemarks.orEmpty()
+        // Override 1: If text says "Update to 1" or "Ep 1", it has started
         if (RE_STARTED_REMARK.containsMatchIn(remarks)) return false
-        val text = "$remarks ${item.vodVersion.orEmpty()} ${item.vodState.orEmpty()}"
+        
+        // Override 2: If backend playlist contains real episodes, it has started
+        if (hasStartedEpisodes(item)) return false
+
+        // Otherwise, fall back to looking for "Trailer" / "Coming Soon" keywords
+        val text = "${item.vodName.orEmpty()} $remarks ${item.vodVersion.orEmpty()} ${item.vodState.orEmpty()}"
         return TRAILER_KEYWORDS.any { text.contains(it, ignoreCase = true) }
     }
 
@@ -272,6 +304,7 @@ class DonghuaFunProvider : MainAPI() {
 
                 val number = RE_EP_NUM.find(label)?.groupValues?.get(1)?.toIntOrNull()
                     ?.takeIf { it > 0 } ?: (nIdx + 1)
+                
                 val playUrl = "$mainUrl/index.php/vod/play/id/$showId/sid/${sIdx + 1}/nid/${nIdx + 1}.html"
 
                 numbers.getOrPut(number) { mutableListOf() }.add("$code||$value||$playUrl")
@@ -432,6 +465,7 @@ class DonghuaFunProvider : MainAPI() {
 
     override suspend fun load(url: String): LoadResponse {
         val showId = detailUrlToId(url)
+
         if (showId.isNotEmpty()) {
             val item = apiFetch("ac=detail&ids=$showId")?.list?.firstOrNull()
             if (item != null) {
@@ -442,7 +476,7 @@ class DonghuaFunProvider : MainAPI() {
                 }
             }
         }
-        DonghuafunLogger.d("[PATH_CHECK: Details] Falling back to HTML details for $url")
+        DonghuafunLogger.d("[PATH_CHECK: Details] API Failed/Missing, using SLOW HTML PATH for URL: $url")
         return loadHtml(url)
     }
 
@@ -647,15 +681,19 @@ class DonghuaFunProvider : MainAPI() {
         }
         val subCallback: (SubtitleFile) -> Unit = { collector.emitSubtitle(it) }
 
-        try {
-            resolveApiValue(from, value, playUrl, subCallback, linkCallback)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            DonghuafunLogger.e("[LoadLinks:API] Error for '$from': ${e.message}", e)
+        val apiJob = async {
+            try {
+                resolveApiValue(from, value, playUrl, subCallback, linkCallback)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                DonghuafunLogger.e("[LoadLinks:API] Error for '$from': ${e.message}", e)
+            }
         }
 
-        // Wait sequentially. If API successfully generated a Rumble link, it won't duplicate the HTML play page fetch.
+        apiJob.await()
+        
+        // Wait sequentially. Only hit the HTML play page if the API failed to yield a successful link for this source.
         if (!got.get() && playUrl.isNotBlank()) {
             DonghuafunLogger.d("[LoadLinks:API->HTML] API yielded 0 links for '$from', falling back to play page: $playUrl")
             resolveViaPlayPage(tabName, playUrl, collector, serverCounter)
