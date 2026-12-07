@@ -299,14 +299,12 @@ class DonghuaFunProvider : MainAPI() {
                 
                 val playUrl = "$mainUrl/index.php/vod/play/id/$showId/sid/${sIdx + 1}/nid/${nIdx + 1}.html"
 
-                // Appending server code natively so resolveApiSource can catch it instantly
                 numbers.getOrPut(number) { mutableListOf() }.add("$code||$value||$playUrl")
                 if (label.isNotEmpty()) labels.putIfAbsent(number, label)
             }
         }
 
         return numbers.map { (number, entries) ->
-            // Prevents CloudStream's newEpisode from mangling the prefix
             newEpisode("$mainUrl/$API_DATA_PREFIX" + entries.joinToString(",,")) {
                 this.name = labels[number] ?: "Episode $number"
                 this.episode = number
@@ -653,40 +651,50 @@ class DonghuaFunProvider : MainAPI() {
         }
     }
 
+    /**
+     * CONCURRENT RESOLUTION: 
+     * Launches the fast API check and the HTML scraper at the same time.
+     * This guarantees we get the immediate Dailymotion API link while also 
+     * scraping the hidden Rumble iframes injected into the HTML body.
+     */
     private suspend fun resolveApiSource(
         parts: List<String>,
         collector: LinkCollector,
         serverCounter: AtomicInteger
-    ) {
+    ) = coroutineScope {
         val from = parts.getOrNull(0).orEmpty()
         val value = parts.getOrNull(1).orEmpty().trim().replace("\\/", "/")
         val playUrl = parts.getOrNull(2).orEmpty()
-        if (value.isEmpty()) return
+        if (value.isEmpty()) return@coroutineScope
 
         val tabName = serverTabName(from)
 
         val isGanjing = from.contains("ganjing", ignoreCase = true) ||
                 value.contains("ganjingworld.com", ignoreCase = true)
-        if (isGanjing && !value.contains(".m3u8", ignoreCase = true)) return
+        if (isGanjing && !value.contains(".m3u8", ignoreCase = true)) return@coroutineScope
 
-        val got = AtomicBoolean(false)
         val linkCallback: (ExtractorLink) -> Unit = { link ->
-            got.set(true)
             collector.emit(link, tabName, from)
         }
         val subCallback: (SubtitleFile) -> Unit = { collector.emitSubtitle(it) }
 
-        try {
-            resolveApiValue(from, value, playUrl, subCallback, linkCallback)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            // fall through to the HTML fallback
+        // 1. FAST API EXTRACTION 
+        launch {
+            try {
+                resolveApiValue(from, value, playUrl, subCallback, linkCallback)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                DonghuafunLogger.e("[LoadLinks:API] API resolve failed for '$from'", e)
+            }
         }
 
-        if (!got.get() && playUrl.isNotBlank()) {
-            DonghuafunLogger.d("[LoadLinks:API] API yielded 0 links for '$from', falling back to HTML play page")
-            resolveViaPlayPage(tabName, playUrl, collector, serverCounter)
+        // 2. CONCURRENT HTML SCRAPER (Hunts for missing Rumble iframes not logged in the API JSON)
+        if (playUrl.isNotBlank()) {
+            launch {
+                DonghuafunLogger.d("[LoadLinks:API] Launching concurrent HTML scrape for hidden iframes on: $playUrl")
+                resolveViaPlayPage(tabName, playUrl, collector, serverCounter)
+            }
         }
     }
 
@@ -758,7 +766,7 @@ class DonghuaFunProvider : MainAPI() {
             .mapNotNull { m -> RE_DM_TOKEN.find(m.groupValues[1])?.groupValues?.get(1) }
             .firstOrNull()
 
-        // Scan for explicitly injected Rumble iframes directly in HTML body
+        // Scan for explicitly injected Rumble iframes
         val rawRumbleIframe = RE_RUMBLE_IFRAME.find(html)?.groupValues?.get(1)
 
         val playerJson = RE_PLAYER_JSON.find(html)?.groupValues?.get(1)
@@ -818,19 +826,24 @@ class DonghuaFunProvider : MainAPI() {
 
         val collectionCallback: (ExtractorLink) -> Unit = { link -> collector.emit(link, tabName, from) }
 
+        // Independently check for Rumble iframes without blocking Dailymotion
+        if (rawRumbleIframe != null) {
+            DonghuafunLogger.d("[LoadLinks:HTML] -> Found Rumble Iframe fallback: $rawRumbleIframe")
+            withTimeoutOrNull(EXTRACTOR_TIMEOUT_MS) {
+                Rumble().getUrl(rawRumbleIframe, detailPageUrl, subCallback, collectionCallback)
+            }
+        }
+
+        // Independently check for Dailymotion iframes
+        if (dailymotionToken != null) {
+            DonghuafunLogger.d("[LoadLinks:HTML] -> Found Dailymotion Token: $dailymotionToken")
+            withTimeoutOrNull(EXTRACTOR_TIMEOUT_MS) {
+                loadExtractor("https://www.dailymotion.com/video/$dailymotionToken", mainUrl, subCallback, collectionCallback)
+            }
+        }
+
+        // Process standard player_aaaa string (mutually exclusive)
         when {
-            rawRumbleIframe != null -> {
-                DonghuafunLogger.d("[LoadLinks:HTML] -> Found Rumble Iframe fallback: $rawRumbleIframe")
-                withTimeoutOrNull(EXTRACTOR_TIMEOUT_MS) {
-                    Rumble().getUrl(rawRumbleIframe, detailPageUrl, subCallback, collectionCallback)
-                }
-            }
-            dailymotionToken != null -> {
-                DonghuafunLogger.d("[LoadLinks:HTML] -> Found Dailymotion Token: $dailymotionToken")
-                withTimeoutOrNull(EXTRACTOR_TIMEOUT_MS) {
-                    loadExtractor("https://www.dailymotion.com/video/$dailymotionToken", mainUrl, subCallback, collectionCallback)
-                }
-            }
             from.equals("dailymotion", ignoreCase = true) -> {
                 val videoIdMatch = RE_DM_TOKEN.find(rawUrl)
                 val normalizedUrl = if (videoIdMatch != null) "https://www.dailymotion.com/video/${videoIdMatch.groupValues[1]}"
