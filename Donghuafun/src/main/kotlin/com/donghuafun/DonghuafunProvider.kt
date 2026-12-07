@@ -72,6 +72,9 @@ class DonghuaFunProvider : MainAPI() {
         private const val CATALOGUE_TTL_MS = 10 * 60_000L
         private const val MAIN_PAGE_SIZE = 40
 
+        private const val API_DATA_PREFIX = "API|"
+        private const val SERVER_SEP = "\$\$\$"
+
         private val catalogueMutex = Mutex()
 
         @Volatile
@@ -84,7 +87,6 @@ class DonghuaFunProvider : MainAPI() {
         private val RE_CONTROL_CHARS = Regex("[\\u0000-\\u001F]")
 
         private val RE_DM_IFRAME = Regex("""<iframe[^>]+src=['"]([^'"]*dailymotion[^'"]*)['"]""", RegexOption.IGNORE_CASE)
-        private val RE_RUMBLE_IFRAME = Regex("""<iframe[^>]+src=['"]([^'"]*rumble\.com/embed/[^'"]*)['"]""", RegexOption.IGNORE_CASE)
         private val RE_DM_TOKEN = Regex("""[?&]video=([^&"']+)""")
         private val RE_PLAYER_JSON = Regex("""var\s+player_aaaa\s*=\s*(\{.*?\})\s*(?:;|</script>)""", RegexOption.DOT_MATCHES_ALL)
 
@@ -114,9 +116,9 @@ class DonghuaFunProvider : MainAPI() {
         private val MOVIE_KEYWORDS = listOf(
             "movie", "film", "剧场版", "电影", "劇場版", "映画"
         )
-
-        private val RE_STARTED_REMARK = Regex("""\b(?:ep|episode)\s*0*[1-9]\d*\b""", RegexOption.IGNORE_CASE)
         
+        private val RE_STARTED_REMARK = Regex("""\b(?:ep|episode)\s*0*[1-9]\d*\b""", RegexOption.IGNORE_CASE)
+
         private val mainPageCache =
             ConcurrentHashMap<String, Pair<List<CachedCard>, Long>>()
     }
@@ -203,9 +205,9 @@ class DonghuaFunProvider : MainAPI() {
 
     private fun isUpcoming(item: VodItem): Boolean {
         val remarks = item.vodRemarks.orEmpty()
-        val statusText = "$remarks ${item.vodVersion.orEmpty()} ${item.vodState.orEmpty()}"
+        val text = "${item.vodName.orEmpty()} $remarks ${item.vodVersion.orEmpty()} ${item.vodState.orEmpty()}"
         if (RE_STARTED_REMARK.containsMatchIn(remarks)) return false
-        return TRAILER_KEYWORDS.any { statusText.contains(it, ignoreCase = true) }
+        return TRAILER_KEYWORDS.any { text.contains(it, ignoreCase = true) }
     }
 
     private fun isMovie(item: VodItem): Boolean {
@@ -232,9 +234,20 @@ class DonghuaFunProvider : MainAPI() {
                 normalize(item.vodSub).contains(nq)
     }
 
-    // =====================================================================
-    //  MAIN PAGE (API PATH KEPT FOR SPEED)
-    // =====================================================================
+    private fun cleanText(html: String?): String =
+        html?.let { Jsoup.parse(it).text() }.orEmpty().replace('\u3000', ' ').trim()
+
+    private fun extractGenres(item: VodItem): List<String> =
+        item.vodClass.orEmpty().split(',', '，').map { it.trim() }.filter { it.isNotEmpty() }
+
+    private fun serverTabName(from: String): String {
+        val lc = from.lowercase()
+        return when {
+            lc.startsWith("indo") -> "Indo $from"
+            lc.startsWith("eng") -> "English $from"
+            else -> from
+        }
+    }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val catalogue = getCatalogue()
@@ -359,12 +372,10 @@ class DonghuaFunProvider : MainAPI() {
         return results.distinctBy { it.url }
     }
 
-    // =====================================================================
-    //  LOAD (FORCED TO HTML PATH TO CAPTURE RUMBLE TABS)
-    // =====================================================================
-
     override suspend fun load(url: String): LoadResponse {
-        DonghuafunLogger.d("[PATH_CHECK: Details] Forcing HTML PATH to accurately capture all player tabs (API drops servers)")
+        // Bypassing API here is MANDATORY because the MacCMS API database does not include the Rumble servers.
+        // Forcing HTML ensures the code scrapes the physical HTML tabs and finds Rumble.
+        DonghuafunLogger.d("[PATH_CHECK: Details] Forcing HTML PATH to accurately capture all player tabs (API drops Rumble servers)")
         return loadHtml(url)
     }
 
@@ -424,10 +435,6 @@ class DonghuaFunProvider : MainAPI() {
             addEpisodes(DubStatus.None, episodes)
         }
     }
-
-    // =====================================================================
-    //  LINKS (FORCED TO HTML PATH)
-    // =====================================================================
 
     private fun buildFinalName(link: ExtractorLink, tabName: String, fromName: String): String {
         var baseName = if (link.source == this.name) link.name else link.source
@@ -555,42 +562,33 @@ class DonghuaFunProvider : MainAPI() {
             .mapNotNull { m -> RE_DM_TOKEN.find(m.groupValues[1])?.groupValues?.get(1) }
             .firstOrNull()
 
-        val rawRumbleIframe = RE_RUMBLE_IFRAME.find(html)?.groupValues?.get(1)
+        val playerJson = RE_PLAYER_JSON.find(html)?.groupValues?.get(1) ?: return
 
-        val playerJson = RE_PLAYER_JSON.find(html)?.groupValues?.get(1)
-        
-        var rawUrl = ""
-        var from = ""
-        var encrypt = 0
+        var rawUrl = RE_URL.find(playerJson)?.groupValues?.get(1)?.replace("\\/", "/") ?: ""
+        val from = RE_FROM.find(playerJson)?.groupValues?.get(1) ?: ""
+        val encrypt = RE_ENCRYPT.find(playerJson)?.groupValues?.get(1)?.toIntOrNull() ?: 0
 
-        if (playerJson != null) {
-            rawUrl = RE_URL.find(playerJson)?.groupValues?.get(1)?.replace("\\/", "/") ?: ""
-            from = RE_FROM.find(playerJson)?.groupValues?.get(1) ?: ""
-            encrypt = RE_ENCRYPT.find(playerJson)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        DonghuafunLogger.d("[LoadLinks:HTML] Found player_aaaa: from='$from', encrypt=$encrypt, rawUrl='$rawUrl'")
 
-            DonghuafunLogger.d("[LoadLinks:HTML] Found player_aaaa: from='$from', encrypt=$encrypt, rawUrl='$rawUrl'")
+        if (encrypt == 1) {
+            rawUrl = URLDecoder.decode(rawUrl, "UTF-8")
+        } else if (encrypt == 2) {
+            rawUrl = URLDecoder.decode(String(Base64.decode(rawUrl, Base64.DEFAULT)), "UTF-8")
+        }
 
-            if (encrypt == 1) {
-                rawUrl = URLDecoder.decode(rawUrl, "UTF-8")
-            } else if (encrypt == 2) {
-                rawUrl = URLDecoder.decode(String(Base64.decode(rawUrl, Base64.DEFAULT)), "UTF-8")
-            }
-
-            val subUrlRaw = RE_SUB_RAW.find(playerJson)?.groupValues?.get(1)?.replace("\\/", "/") ?: ""
-            if (subUrlRaw.isNotEmpty()) {
-                var decodedSub = subUrlRaw
-                try {
-                    if (encrypt == 1 && !decodedSub.startsWith("http")) {
-                        decodedSub = URLDecoder.decode(decodedSub, "UTF-8")
-                    } else if (encrypt == 2 && !decodedSub.startsWith("http") && !decodedSub.startsWith("/")) {
-                        decodedSub = URLDecoder.decode(String(Base64.decode(decodedSub, Base64.DEFAULT)), "UTF-8")
-                    }
-                } catch (e: Exception) {
-                    decodedSub = subUrlRaw
+        val subUrlRaw = RE_SUB_RAW.find(playerJson)?.groupValues?.get(1)?.replace("\\/", "/") ?: ""
+        if (subUrlRaw.isNotEmpty()) {
+            var decodedSub = subUrlRaw
+            try {
+                if (encrypt == 1 && !decodedSub.startsWith("http")) {
+                    decodedSub = URLDecoder.decode(decodedSub, "UTF-8")
+                } else if (encrypt == 2 && !decodedSub.startsWith("http") && !decodedSub.startsWith("/")) {
+                    decodedSub = URLDecoder.decode(String(Base64.decode(decodedSub, Base64.DEFAULT)), "UTF-8")
                 }
-                if (decodedSub.isNotBlank()) collector.emitSubtitle(SubtitleFile("English", fixUrl(decodedSub)))
+            } catch (e: Exception) {
+                decodedSub = subUrlRaw
             }
-            if (rawUrl.contains("url=")) rawUrl = URLDecoder.decode(rawUrl.substringAfter("url="), "UTF-8")
+            if (decodedSub.isNotBlank()) collector.emitSubtitle(SubtitleFile("English", fixUrl(decodedSub)))
         }
 
         RE_TRACK_SRC.findAll(html).forEach { track ->
@@ -608,6 +606,7 @@ class DonghuaFunProvider : MainAPI() {
         val playerConfigSub = RE_SUB_CONFIG.find(html)?.groupValues?.get(1)?.replace("\\/", "/")
         if (!playerConfigSub.isNullOrBlank()) collector.emitSubtitle(SubtitleFile("English", fixUrl(playerConfigSub)))
 
+        if (rawUrl.contains("url=")) rawUrl = URLDecoder.decode(rawUrl.substringAfter("url="), "UTF-8")
         val isM3u8 = rawUrl.contains(".m3u8", ignoreCase = true)
 
         if ((rawUrl.contains("ganjingworld.com", ignoreCase = true) || from.contains("ganjing", ignoreCase = true)) && !isM3u8) {
@@ -616,15 +615,10 @@ class DonghuaFunProvider : MainAPI() {
 
         val collectionCallback: (ExtractorLink) -> Unit = { link -> collector.emit(link, tabName, from) }
 
+        // Core processing exact matching donghuafun data_2.txt
         when {
-            rawRumbleIframe != null -> {
-                DonghuafunLogger.d("[LoadLinks:HTML] -> Found Rumble Iframe fallback: $rawRumbleIframe")
-                withTimeoutOrNull(EXTRACTOR_TIMEOUT_MS) {
-                    Rumble().getUrl(rawRumbleIframe, detailPageUrl, subCallback, collectionCallback)
-                }
-            }
             dailymotionToken != null -> {
-                DonghuafunLogger.d("[LoadLinks:HTML] -> Found Dailymotion Token: $dailymotionToken")
+                DonghuafunLogger.d("[LoadLinks:HTML] -> Dailymotion Token Path: $dailymotionToken")
                 withTimeoutOrNull(EXTRACTOR_TIMEOUT_MS) {
                     loadExtractor("https://www.dailymotion.com/video/$dailymotionToken", mainUrl, subCallback, collectionCallback)
                 }
@@ -633,7 +627,7 @@ class DonghuaFunProvider : MainAPI() {
                 val videoIdMatch = RE_DM_TOKEN.find(rawUrl)
                 val normalizedUrl = if (videoIdMatch != null) "https://www.dailymotion.com/video/${videoIdMatch.groupValues[1]}"
                 else if (rawUrl.startsWith("http")) rawUrl else "https://www.dailymotion.com/video/$rawUrl"
-
+                
                 DonghuafunLogger.d("[LoadLinks:HTML] -> Dailymotion ID Path: $normalizedUrl")
                 withTimeoutOrNull(EXTRACTOR_TIMEOUT_MS) {
                     loadExtractor(normalizedUrl, mainUrl, subCallback, collectionCallback)
