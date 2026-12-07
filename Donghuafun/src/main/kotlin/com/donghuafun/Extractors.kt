@@ -41,6 +41,7 @@ class DonghuaFunExtractor : ExtractorApi() {
             rawUrl
         }
 
+        // Fixed Kotlin compiler syntax parsing failure on "to" map creation
         val (headers, chosenReferer) = when {
             m3u8Url.contains("ganjingworld.com", ignoreCase = true) ->
                 Pair(GANJING_HEADERS, "https://www.ganjingworld.com/")
