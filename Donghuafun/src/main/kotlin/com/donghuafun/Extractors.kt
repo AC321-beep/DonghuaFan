@@ -33,7 +33,6 @@ class DonghuaFunExtractor : ExtractorApi() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
-        DonghuafunLogger.d("[Extractor:DonghuaFun] Input URL: $url")
         val rawUrl = if (url.contains("?url=")) url.substringAfter("?url=") else url
         val m3u8Url = try {
             if (rawUrl.startsWith("http")) rawUrl else URLDecoder.decode(rawUrl, "UTF-8")
@@ -41,7 +40,6 @@ class DonghuaFunExtractor : ExtractorApi() {
             rawUrl
         }
 
-        // Fixed Kotlin compiler syntax parsing failure on "to" map creation
         val (headers, chosenReferer) = when {
             m3u8Url.contains("ganjingworld.com", ignoreCase = true) ->
                 Pair(GANJING_HEADERS, "https://www.ganjingworld.com/")
@@ -49,14 +47,11 @@ class DonghuaFunExtractor : ExtractorApi() {
                 Pair(WEB_SPOOF_HEADERS, "https://play.donghuafun.com/")
             else -> Pair(DIRECT_HEADERS, "")
         }
-        val extractorName = this.name
-
-        DonghuafunLogger.d("[Extractor:DonghuaFun] Emitting M3U8: $m3u8Url (referer='$chosenReferer')")
 
         // Pass the Master M3U8 directly to retain separated audio tracks.
         callback.invoke(
             newExtractorLink(
-                extractorName,
+                this.name,
                 "DonghuaFun (Auto)",
                 m3u8Url,
                 ExtractorLinkType.M3U8
@@ -93,12 +88,10 @@ class GanjingWorld : ExtractorApi() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
-        DonghuafunLogger.d("[Extractor:GanjingWorld] Fetching: $url")
         val html = withTimeoutOrNull(FETCH_TIMEOUT_MS) {
             try {
                 app.get(url, referer = referer ?: mainUrl).text
             } catch (e: Exception) {
-                DonghuafunLogger.e("[Extractor:GanjingWorld] Fetch failed: ${e.message}", e)
                 null
             }
         } ?: return
@@ -106,7 +99,6 @@ class GanjingWorld : ExtractorApi() {
         val m3u8Match = RE_M3U8.find(html)?.value?.replace("\\/", "/")
 
         if (m3u8Match != null) {
-            DonghuafunLogger.d("[Extractor:GanjingWorld] Found M3U8: $m3u8Match")
             callback.invoke(
                 newExtractorLink(name, "$name (Auto)", m3u8Match, ExtractorLinkType.M3U8) {
                     this.referer = referer ?: mainUrl
@@ -117,15 +109,12 @@ class GanjingWorld : ExtractorApi() {
         } else {
             val videoMatch = RE_MP4.find(html)?.value?.replace("\\/", "/")
             if (videoMatch != null) {
-                DonghuafunLogger.d("[Extractor:GanjingWorld] Found MP4: $videoMatch")
                 callback.invoke(
                     newExtractorLink(name, name, videoMatch, ExtractorLinkType.VIDEO) {
                         this.referer = referer ?: mainUrl
                         this.quality = Qualities.Unknown.value
                     }
                 )
-            } else {
-                DonghuafunLogger.w("[Extractor:GanjingWorld] No m3u8/mp4 found in page")
             }
         }
     }
@@ -138,14 +127,7 @@ class Rumble : ExtractorApi() {
 
     companion object {
         private const val FETCH_TIMEOUT_MS = 12_000L
-
-        // Short timeout for the split attempt. Auto is already emitted before
-        // this runs, so the user is never waiting on it. Bounded so a slow
-        // master can't hold the semaphore permit for long.
         private const val SPLIT_TIMEOUT_MS = 2_500L
-
-        // Tolerant JSON blob extraction (no regex — substringAfter/BEFORE never
-        // fail and always return something usable).
 
         private val RE_VIDEO_URL = Regex(
             """https?:(?:\\/|/)(?:\\/|/)[^"'\s<>‘’“”]+\.(?:mp4|m3u8)[^"'\s<>‘’“”]*"""
@@ -162,31 +144,28 @@ class Rumble : ExtractorApi() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
-        DonghuafunLogger.d("[Extractor:Rumble] Input URL: $url")
-        // Fast path: caller already handed us a direct file.
         if (url.endsWith(".mp4", ignoreCase = true) || url.endsWith(".m3u8", ignoreCase = true)) {
             val linkType = if (url.endsWith(".m3u8", ignoreCase = true))
                 ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
 
-            DonghuafunLogger.d("[Extractor:Rumble] Direct file fast path: $url")
             callback(newExtractorLink(name, name, url, linkType) {
                 this.referer = referer ?: mainUrl
             })
             return
         }
 
-        val html = withTimeoutOrNull(FETCH_TIMEOUT_MS) {
+        val response = withTimeoutOrNull(FETCH_TIMEOUT_MS) {
             try {
-                app.get(url, referer = referer ?: mainUrl).text
+                app.get(url, referer = referer ?: mainUrl)
             } catch (e: Exception) {
                 DonghuafunLogger.e("[Extractor:Rumble] Fetch failed: ${e.message}", e)
                 null
             }
         } ?: return
+        
+        DonghuafunLogger.d("[Extractor:Rumble] HTTP Response Code: ${response.code} (URL: ${response.url})")
+        val html = response.text
 
-        // Tolerant JSON blob extraction:
-        //   - If "{"mp4" is present → slice from there up to "evt":{ (or end if absent)
-        //   - If "{"mp4" is missing → scan the whole HTML (regex still filters junk)
         val afterMp4 = html.substringAfter("{\"mp4", "")
         val scriptData = if (afterMp4.isEmpty()) {
             html
@@ -199,17 +178,11 @@ class Rumble : ExtractorApi() {
         RE_VIDEO_URL.findAll(scriptData).forEach { match ->
             val cleanUrl = match.value.replace("\\/", "/")
 
-            // Domain filter — only accept Rumble CDN URLs
             if (!cleanUrl.contains("rumble.com", ignoreCase = true)) return@forEach
-
             if (JUNK_KEYWORDS.any { cleanUrl.contains(it, ignoreCase = true) }) return@forEach
 
             if (scrapedUrls.add(cleanUrl)) {
                 if (cleanUrl.contains(".m3u8", ignoreCase = true)) {
-                    DonghuafunLogger.d("[Extractor:Rumble] Emitting M3U8 Auto: $cleanUrl")
-                    // ---- STAGE 1: Emit "Auto" immediately ----
-                    // No waiting, no parsing. Visible in the UI within ~100 ms
-                    // of the page fetch. The user can start playback right away.
                     callback.invoke(
                         newExtractorLink(name, "$name (Auto)", cleanUrl, ExtractorLinkType.M3U8) {
                             this.referer = url
@@ -217,10 +190,6 @@ class Rumble : ExtractorApi() {
                         }
                     )
 
-                    // ---- STAGE 2: Try to split into variants (background, bounded) ----
-                    // Auto is already on screen, so the user is never blocked by this.
-                    // If the split fails or times out, we still have Auto. If it
-                    // succeeds, the quality entries pop into the UI ~1–2 s later.
                     val variants = try {
                         withTimeoutOrNull(SPLIT_TIMEOUT_MS) {
                             M3u8Helper.generateM3u8(name, cleanUrl, url)
@@ -229,7 +198,6 @@ class Rumble : ExtractorApi() {
                         null
                     }
 
-                    DonghuafunLogger.d("[Extractor:Rumble] M3U8 variants generated: ${variants?.size ?: 0}")
                     variants?.forEach(callback)
 
                 } else if (cleanUrl.contains(".mp4", ignoreCase = true)) {
@@ -244,7 +212,6 @@ class Rumble : ExtractorApi() {
                     val displayLabel = if (qualityInt != Qualities.Unknown.value)
                         "$name ${qualityInt}p" else name
 
-                    DonghuafunLogger.d("[Extractor:Rumble] Emitting MP4 ($displayLabel): $cleanUrl")
                     callback(
                         newExtractorLink(name, displayLabel, cleanUrl, ExtractorLinkType.VIDEO) {
                             this.referer = url
@@ -253,6 +220,10 @@ class Rumble : ExtractorApi() {
                     )
                 }
             }
+        }
+        
+        if (scrapedUrls.isEmpty()) {
+            DonghuafunLogger.w("[Extractor:Rumble] 0 media links extracted from HTML body. (Length: ${html.length}) Cloudflare Challenge active?")
         }
     }
 }
