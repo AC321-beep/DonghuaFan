@@ -30,15 +30,6 @@ class DonghuaFunExtractor : ExtractorApi() {
             "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
             "Accept" to "*/*"
         )
-
-        // Using standard return constructors rather than implicit generics to satisfy the action runner compiler
-        private fun getExtractorContext(url: String): Pair, String> {
-            return when {
-                url.contains("ganjingworld.com", ignoreCase = true) -> Pair(GANJING_HEADERS, "https://www.ganjingworld.com/")
-                url.contains("donghuafun.com", ignoreCase = true) -> Pair(WEB_SPOOF_HEADERS, "https://play.donghuafun.com/")
-                else -> Pair(DIRECT_HEADERS, "")
-            }
-        }
     }
 
     override suspend fun getUrl(
@@ -56,16 +47,26 @@ class DonghuaFunExtractor : ExtractorApi() {
             rawUrl
         }
 
-        val contextPair = getExtractorContext(m3u8Url)
-        val headers = contextPair.first
-        val chosenReferer = contextPair.second
-        val extractorName = this.name
+        // Evaluating headers inline bypasses the Kotlin compiler's Pair, V> parser crash
+        val headers: Map<String, String>
+        val chosenReferer: String
+        
+        if (m3u8Url.contains("ganjingworld.com", ignoreCase = true)) {
+            headers = GANJING_HEADERS
+            chosenReferer = "https://www.ganjingworld.com/"
+        } else if (m3u8Url.contains("donghuafun.com", ignoreCase = true)) {
+            headers = WEB_SPOOF_HEADERS
+            chosenReferer = "https://play.donghuafun.com/"
+        } else {
+            headers = DIRECT_HEADERS
+            chosenReferer = ""
+        }
         
         dLog(TAG, "DonghuaFunExtractor: Pushing Master M3U8 -> $m3u8Url")
 
         callback.invoke(
             newExtractorLink(
-                extractorName,
+                this.name,
                 "DonghuaFun (Auto)",
                 m3u8Url,
                 ExtractorLinkType.M3U8
