@@ -51,14 +51,6 @@ data class VodItem(
     @JsonProperty("vod_play_url") val vodPlayUrl: String? = null
 )
 
-/**
- * DonghuaFun provider.
- *
- * Strategy: MacCMS JSON API first (/api.php/provide/vod/), HTML scraping as fallback.
- *  - mainPage / search / load  -> API, falling back to the original HTML scrapers
- *  - loadLinks                 -> resolves API play values directly and concurrently
- *                                 checks play pages when needed for Rumble/HTML embeds
- */
 class DonghuaFunProvider : MainAPI() {
     override var mainUrl = "https://donghuafun.com"
     override var name = "Donghuafun (4K)"
@@ -75,7 +67,6 @@ class DonghuaFunProvider : MainAPI() {
         private const val EXTRACTOR_TIMEOUT_MS = 15_000L
         private const val MAX_CONCURRENT_SOURCES = 4
 
-        // ---- API ----
         private const val API_PATH = "/api.php/provide/vod/"
         private const val DONGHUA_TYPE_ID = 20
         private const val MAX_API_PAGES = 30
@@ -90,7 +81,6 @@ class DonghuaFunProvider : MainAPI() {
         @Volatile
         private var catalogueCache: Pair<List<VodItem>, Long>? = null
 
-        // ---- HTML main-page cache (fallback path only) ----
         private const val MAIN_PAGE_CACHE_TTL_MS = 5 * 60_000L
 
         private val RE_ID = Regex("""/id/(\d+)\.html""")
@@ -98,6 +88,7 @@ class DonghuaFunProvider : MainAPI() {
         private val RE_CONTROL_CHARS = Regex("[\\u0000-\\u001F]")
 
         private val RE_DM_IFRAME = Regex("""<iframe[^>]+src=['"]([^'"]*dailymotion[^'"]*)['"]""", RegexOption.IGNORE_CASE)
+        private val RE_RUMBLE_IFRAME = Regex("""<iframe[^>]+src=['"]([^'"]*rumble\.com/embed/[^'"]*)['"]""", RegexOption.IGNORE_CASE)
         private val RE_DM_TOKEN = Regex("""[?&]video=([^&"']+)""")
         private val RE_PLAYER_JSON = Regex("""var\s+player_aaaa\s*=\s*(\{.*?\})\s*(?:;|</script>)""", RegexOption.DOT_MATCHES_ALL)
 
@@ -146,10 +137,6 @@ class DonghuaFunProvider : MainAPI() {
         "$mainUrl/index.php/vod/show/id/20/by/time.html" to "Coming Soon",
         "$mainUrl/index.php/vod/show/id/20/by/time.html" to "Movies"
     )
-
-    // =====================================================================
-    //  API LAYER
-    // =====================================================================
 
     private fun sanitizeJson(raw: String): String =
         raw.trimStart('\uFEFF', ' ').replace(RE_CONTROL_CHARS, " ")
@@ -252,10 +239,7 @@ class DonghuaFunProvider : MainAPI() {
         html?.let { Jsoup.parse(it).text() }.orEmpty().replace('\u3000', ' ').trim()
 
     private fun extractGenres(item: VodItem): List<String> =
-        item.vodClass.orEmpty()
-            .split(',', '，')
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
+        item.vodClass.orEmpty().split(',', '，').map { it.trim() }.filter { it.isNotEmpty() }
 
     private fun serverTabName(from: String): String {
         val lc = from.lowercase()
@@ -275,7 +259,7 @@ class DonghuaFunProvider : MainAPI() {
 
         for ((sIdx, from) in froms.withIndex()) {
             val code = from.trim()
-            if (code.isEmpty() || code.contains("vip", ignoreCase = true)) continue
+            if (code.isEmpty()) continue
             val serverEpisodes = urls.getOrNull(sIdx).orEmpty()
             if (serverEpisodes.isBlank()) continue
 
@@ -321,10 +305,6 @@ class DonghuaFunProvider : MainAPI() {
             addEpisodes(DubStatus.None, episodes)
         }
     }
-
-    // =====================================================================
-    //  MAIN PAGE
-    // =====================================================================
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val catalogue = getCatalogue()
@@ -392,10 +372,6 @@ class DonghuaFunProvider : MainAPI() {
         return newHomePageResponse(request.name, filtered, hasNextPage.get())
     }
 
-    // =====================================================================
-    //  SEARCH
-    // =====================================================================
-
     override suspend fun search(query: String): List<SearchResponse> {
         val q = query.trim()
         if (q.isEmpty()) return emptyList()
@@ -454,10 +430,6 @@ class DonghuaFunProvider : MainAPI() {
         return results.distinctBy { it.url }
     }
 
-    // =====================================================================
-    //  LOAD
-    // =====================================================================
-
     override suspend fun load(url: String): LoadResponse {
         val showId = detailUrlToId(url)
         if (showId.isNotEmpty()) {
@@ -493,7 +465,6 @@ class DonghuaFunProvider : MainAPI() {
         for ((index, tab) in tabs.withIndex()) {
             if (index >= listContainers.size) continue
             val tabName = tab.text().trim()
-            if (tabName.contains("vip", ignoreCase = true)) continue
 
             val container = listContainers[index]
             for (a in container.select("a[href*='/vod/play/id/$showId/']")) {
@@ -531,10 +502,6 @@ class DonghuaFunProvider : MainAPI() {
             addEpisodes(DubStatus.None, episodes)
         }
     }
-
-    // =====================================================================
-    //  LINKS
-    // =====================================================================
 
     private fun buildFinalName(link: ExtractorLink, tabName: String, fromName: String): String {
         var baseName = if (link.source == this.name) link.name else link.source
@@ -680,33 +647,18 @@ class DonghuaFunProvider : MainAPI() {
         }
         val subCallback: (SubtitleFile) -> Unit = { collector.emitSubtitle(it) }
 
-        val apiJob = async {
-            try {
-                resolveApiValue(from, value, playUrl, subCallback, linkCallback)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                DonghuafunLogger.e("[LoadLinks:API] Error for '$from': ${e.message}", e)
-            }
+        try {
+            resolveApiValue(from, value, playUrl, subCallback, linkCallback)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            DonghuafunLogger.e("[LoadLinks:API] Error for '$from': ${e.message}", e)
         }
 
-        val isRumbleHint = from.contains("rumble", ignoreCase = true) ||
-                from.contains("rum", ignoreCase = true) ||
-                value.contains("rumble.com", ignoreCase = true)
-
-        // Run HTML play-page check concurrently for Rumble sources, or after API if API yielded nothing.
-        if (playUrl.isNotBlank() && isRumbleHint) {
-            DonghuafunLogger.d("[LoadLinks:API+HTML] Concurrent Rumble play-page check: $playUrl")
-            awaitAll(
-                apiJob,
-                async { resolveViaPlayPage(tabName, playUrl, collector, serverCounter) }
-            )
-        } else {
-            apiJob.await()
-            if (!got.get() && playUrl.isNotBlank()) {
-                DonghuafunLogger.d("[LoadLinks:API->HTML] API yielded 0 links for '$from', falling back to $playUrl")
-                resolveViaPlayPage(tabName, playUrl, collector, serverCounter)
-            }
+        // Wait sequentially. If API successfully generated a Rumble link, it won't duplicate the HTML play page fetch.
+        if (!got.get() && playUrl.isNotBlank()) {
+            DonghuafunLogger.d("[LoadLinks:API->HTML] API yielded 0 links for '$from', falling back to play page: $playUrl")
+            resolveViaPlayPage(tabName, playUrl, collector, serverCounter)
         }
     }
 
@@ -880,10 +832,6 @@ class DonghuaFunProvider : MainAPI() {
         }
     }
 
-    // =====================================================================
-    //  HTML PARSING HELPERS (fallback path)
-    // =====================================================================
-
     private fun parseShowCardsRaw(doc: Document): List<CachedCard> {
         return doc.select("a[href*='/vod/detail/id/']")
             .distinctBy { it.attr("href") }
@@ -910,12 +858,12 @@ class DonghuaFunProvider : MainAPI() {
     private fun filterByCategory(cached: List<CachedCard>, categoryName: String): List<SearchResponse> {
         return cached.filter { card ->
             val text = card.containerText
-            val containsTrailer = TRAILER_KEYWORDS.any { text.contains(it, ignoreCase = true) } &&
+            val isUpcomingCard = TRAILER_KEYWORDS.any { text.contains(it, ignoreCase = true) } &&
                     !RE_STARTED_REMARK.containsMatchIn(text)
             when (categoryName) {
-                "Coming Soon" -> containsTrailer
-                "Recently Updated" -> !containsTrailer
-                "Movies" -> MOVIE_KEYWORDS.any { text.contains(it, ignoreCase = true) } && !containsTrailer
+                "Coming Soon" -> isUpcomingCard
+                "Recently Updated" -> !isUpcomingCard
+                "Movies" -> MOVIE_KEYWORDS.any { text.contains(it, ignoreCase = true) } && !isUpcomingCard
                 else -> true
             }
         }.map { it.response }
@@ -940,14 +888,14 @@ class DonghuaFunProvider : MainAPI() {
                     else -> a
                 }
                 val cardText = container.text()
-                val containsTrailerKeyword = TRAILER_KEYWORDS.any { keyword -> cardText.contains(keyword, ignoreCase = true) } &&
+                val isUpcomingCard = TRAILER_KEYWORDS.any { keyword -> cardText.contains(keyword, ignoreCase = true) } &&
                         !RE_STARTED_REMARK.containsMatchIn(cardText)
                 val containsMovieKeyword = MOVIE_KEYWORDS.any { keyword -> cardText.contains(keyword, ignoreCase = true) }
 
                 when {
-                    isComingSoon -> containsTrailerKeyword
-                    isRecentlyUpdated -> !containsTrailerKeyword
-                    isMovie -> containsMovieKeyword && !containsTrailerKeyword
+                    isComingSoon -> isUpcomingCard
+                    isRecentlyUpdated -> !isUpcomingCard
+                    isMovie -> containsMovieKeyword && !isUpcomingCard
                     else -> true
                 }
             }
