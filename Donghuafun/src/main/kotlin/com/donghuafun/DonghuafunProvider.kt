@@ -51,14 +51,6 @@ data class VodItem(
     @JsonProperty("vod_play_url") val vodPlayUrl: String? = null
 )
 
-/**
- * DonghuaFun provider.
- *
- * Strategy: MacCMS JSON API first (/api.php/provide/vod/), HTML scraping as fallback.
- *  - mainPage / search / load  -> API, falling back to the original HTML scrapers
- *  - loadLinks                 -> resolves API play values directly; if a source yields
- *                                 nothing, falls back to parsing the play page (player_aaaa)
- */
 class DonghuaFunProvider : MainAPI() {
     override var mainUrl = "https://donghuafun.com"
     override var name = "Donghuafun (4K)"
@@ -75,15 +67,12 @@ class DonghuaFunProvider : MainAPI() {
         private const val EXTRACTOR_TIMEOUT_MS = 15_000L
         private const val MAX_CONCURRENT_SOURCES = 4
 
-        // ---- API ----
         private const val API_PATH = "/api.php/provide/vod/"
         private const val DONGHUA_TYPE_ID = 20
         private const val MAX_API_PAGES = 30
         private const val CATALOGUE_TTL_MS = 10 * 60_000L
         private const val MAIN_PAGE_SIZE = 40
 
-        // Episode data produced by the API path starts with this marker so loadLinks
-        // can tell it apart from legacy "tab||playPageUrl" data.
         private const val API_DATA_PREFIX = "API|"
         private const val SERVER_SEP = "\$\$\$"
 
@@ -92,7 +81,6 @@ class DonghuaFunProvider : MainAPI() {
         @Volatile
         private var catalogueCache: Pair<List<VodItem>, Long>? = null
 
-        // ---- HTML main-page cache (fallback path only) ----
         private const val MAIN_PAGE_CACHE_TTL_MS = 5 * 60_000L
 
         private val RE_ID = Regex("""/id/(\d+)\.html""")
@@ -122,7 +110,6 @@ class DonghuaFunProvider : MainAPI() {
         private val RE_SQUARE_CLEAN = Regex("""\[.*?]""")
         private val RE_ROUND_CLEAN = Regex("""\(.*?\)""")
 
-        // Category keywords (used by both the API and the HTML paths)
         private val TRAILER_KEYWORDS = listOf(
             "trailer", "coming soon", "not yet aired",
             "upcoming", "releasing soon", "0 episode"
@@ -130,6 +117,10 @@ class DonghuaFunProvider : MainAPI() {
         private val MOVIE_KEYWORDS = listOf(
             "movie", "film", "剧场版", "电影", "劇場版", "映画"
         )
+        
+        // Accurate filtering for things mistakenly marked "Coming Soon" when they have actually started
+        private val RE_STARTED_REMARK = Regex("""\b(?:ep|episode)\s*0*[1-9]\d*\b""", RegexOption.IGNORE_CASE)
+        private val RE_TRAILER_LABEL = Regex("""\b(?:trailer|preview|teaser|pv|mv|coming\s*soon)\b""", RegexOption.IGNORE_CASE)
 
         private val mainPageCache =
             ConcurrentHashMap<String, Pair<List<CachedCard>, Long>>()
@@ -149,21 +140,11 @@ class DonghuaFunProvider : MainAPI() {
         "$mainUrl/index.php/vod/show/id/20/by/time.html" to "Movies"
     )
 
-    // =====================================================================
-    //  API LAYER
-    // =====================================================================
-
     private fun sanitizeJson(raw: String): String =
         raw.trimStart('\uFEFF', ' ').replace(RE_CONTROL_CHARS, " ")
 
-    /**
-     * Calls the MacCMS provide API. Returns null on any failure (network, non-JSON,
-     * code != 1) so callers can fall back to HTML scraping.
-     */
     private suspend fun apiFetch(query: String): VodApiResponse? {
         val requestUrl = "$mainUrl$API_PATH?$query"
-        DonghuafunLogger.d("[API] Requesting: $requestUrl")
-
         val text = withTimeoutOrNull(API_TIMEOUT_MS) {
             try {
                 app.get(
@@ -178,60 +159,26 @@ class DonghuaFunProvider : MainAPI() {
                 DonghuafunLogger.e("[API] Network error for '$query': ${e.message}", e)
                 null
             }
-        }
+        } ?: return null
 
-        if (text == null) {
-            DonghuafunLogger.w("[API] Timeout or null body for '$query'")
-            return null
-        }
-
-        val parsed = tryParseJson<VodApiResponse>(sanitizeJson(text))
-        if (parsed == null) {
-            val preview = text.replace("\n", " ").take(180)
-            DonghuafunLogger.w("[API] Non-JSON or parse failure for '$query'. Body preview: $preview")
-            return null
-        }
-
-        val valid = parsed.takeIf { it.code == 1 && it.list != null }
-        if (valid == null) {
-            DonghuafunLogger.w("[API] Invalid payload for '$query': code=${parsed.code}, listNull=${parsed.list == null}")
-        } else {
-            DonghuafunLogger.d("[API] Success for '$query': items=${valid.list?.size ?: 0}, pageCount=${valid.pageCount}")
-        }
-        return valid
+        val parsed = tryParseJson<VodApiResponse>(sanitizeJson(text)) ?: return null
+        return parsed.takeIf { it.code == 1 && it.list != null }
     }
 
-    /**
-     * Full catalogue (~200 titles), fetched once and cached. All home rows are derived from it
-     * locally, so switching rows costs nothing. Returns an empty list if the API is unavailable.
-     */
     private suspend fun getCatalogue(): List<VodItem> {
         catalogueCache?.let { (items, ts) ->
-            if (System.currentTimeMillis() - ts < CATALOGUE_TTL_MS) {
-                DonghuafunLogger.d("[Catalogue] Cache HIT (${items.size} items)")
-                return items
-            }
+            if (System.currentTimeMillis() - ts < CATALOGUE_TTL_MS) return items
         }
         return catalogueMutex.withLock {
             catalogueCache?.let { (items, ts) ->
-                if (System.currentTimeMillis() - ts < CATALOGUE_TTL_MS) {
-                    DonghuafunLogger.d("[Catalogue] Cache HIT after lock (${items.size} items)")
-                    return@withLock items
-                }
+                if (System.currentTimeMillis() - ts < CATALOGUE_TTL_MS) return@withLock items
             }
 
-            DonghuafunLogger.d("[Catalogue] Cache MISS -> fetching API page 1")
-            val first = apiFetch("ac=detail&t=$DONGHUA_TYPE_ID&pg=1")
-            if (first == null) {
-                DonghuafunLogger.w("[Catalogue] Page 1 API failed -> returning empty list")
-                return@withLock emptyList()
-            }
-
+            val first = apiFetch("ac=detail&t=$DONGHUA_TYPE_ID&pg=1") ?: return@withLock emptyList()
             val all = first.list.orEmpty().toMutableList()
             val pages = minOf(first.pageCount ?: 1, MAX_API_PAGES)
 
             if (pages > 1) {
-                DonghuafunLogger.d("[Catalogue] Fetching remaining API pages 2..$pages")
                 coroutineScope {
                     (2..pages).map { p ->
                         async { apiFetch("ac=detail&t=$DONGHUA_TYPE_ID&pg=$p")?.list.orEmpty() }
@@ -240,12 +187,7 @@ class DonghuaFunProvider : MainAPI() {
             }
 
             val result = all.filter { it.vodId != null }.distinctBy { it.vodId }
-            if (result.isNotEmpty()) {
-                catalogueCache = result to System.currentTimeMillis()
-                DonghuafunLogger.d("[Catalogue] Cached ${result.size} distinct items")
-            } else {
-                DonghuafunLogger.w("[Catalogue] API returned 0 valid items")
-            }
+            if (result.isNotEmpty()) catalogueCache = result to System.currentTimeMillis()
             result
         }
     }
@@ -264,9 +206,28 @@ class DonghuaFunProvider : MainAPI() {
         }
     }
 
+    private fun hasStartedEpisodes(item: VodItem, statusText: String): Boolean {
+        val rawPlayUrl = item.vodPlayUrl.orEmpty()
+        if (rawPlayUrl.isBlank()) return false
+        val hasUpcomingStatus = TRAILER_KEYWORDS.any { statusText.contains(it, ignoreCase = true) }
+        return rawPlayUrl.split(SERVER_SEP).any { serverBlock ->
+            serverBlock.split("#").any { raw ->
+                if (raw.isBlank()) return@any false
+                val dollar = raw.indexOf('$')
+                val label = if (dollar >= 0) raw.substring(0, dollar).trim() else ""
+                val value = (if (dollar >= 0) raw.substring(dollar + 1) else raw).trim()
+                if (value.isEmpty()) return@any false
+
+                if (label.isNotEmpty()) !RE_TRAILER_LABEL.containsMatchIn(label) else !hasUpcomingStatus
+            }
+        }
+    }
+
     private fun isUpcoming(item: VodItem): Boolean {
-        val text = "${item.vodName.orEmpty()} ${item.vodRemarks.orEmpty()} ${item.vodVersion.orEmpty()} ${item.vodState.orEmpty()}"
-        return TRAILER_KEYWORDS.any { text.contains(it, ignoreCase = true) }
+        val remarks = item.vodRemarks.orEmpty()
+        val statusText = "$remarks ${item.vodVersion.orEmpty()} ${item.vodState.orEmpty()}"
+        if (hasStartedEpisodes(item, statusText) || RE_STARTED_REMARK.containsMatchIn(remarks)) return false
+        return TRAILER_KEYWORDS.any { statusText.contains(it, ignoreCase = true) }
     }
 
     private fun isMovie(item: VodItem): Boolean {
@@ -296,14 +257,9 @@ class DonghuaFunProvider : MainAPI() {
     private fun cleanText(html: String?): String =
         html?.let { Jsoup.parse(it).text() }.orEmpty().replace('\u3000', ' ').trim()
 
-    /** Same tags the HTML detail page yields from its /class/ links (vod_class). */
     private fun extractGenres(item: VodItem): List<String> =
-        item.vodClass.orEmpty()
-            .split(',', '，')
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
+        item.vodClass.orEmpty().split(',', '，').map { it.trim() }.filter { it.isNotEmpty() }
 
-    /** Maps an API server code to a readable tab name so buildFinalName can detect the language. */
     private fun serverTabName(from: String): String {
         val lc = from.lowercase()
         return when {
@@ -313,17 +269,9 @@ class DonghuaFunProvider : MainAPI() {
         }
     }
 
-    /**
-     * Builds episodes from vod_play_from / vod_play_url.
-     * Servers are separated by $$$, episodes by #, each episode is "EPxx$value".
-     * Episodes are merged across servers by their number (NOT by position, because
-     * servers cover different ranges). VIP servers are skipped.
-     * Episode data = API|from||value||playPageUrl,,from||value||playPageUrl,,...
-     */
     private suspend fun buildApiEpisodes(item: VodItem, showId: String): List<Episode> {
         val froms = item.vodPlayFrom.orEmpty().split(SERVER_SEP)
         val urls = item.vodPlayUrl.orEmpty().split(SERVER_SEP)
-        DonghuafunLogger.d("[Load:API] showId=$showId -> servers=${froms.filter { it.isNotBlank() }}")
 
         val numbers = sortedMapOf<Int, MutableList<String>>()
         val labels = HashMap<Int, String>()
@@ -351,7 +299,8 @@ class DonghuaFunProvider : MainAPI() {
         }
 
         return numbers.map { (number, entries) ->
-            newEpisode(API_DATA_PREFIX + entries.joinToString(",,")) {
+            // Injects valid scheme prefix so newEpisode logic doesn't corrupt it
+            newEpisode("$mainUrl/$API_DATA_PREFIX" + entries.joinToString(",,")) {
                 this.name = labels[number] ?: "Episode $number"
                 this.episode = number
             }
@@ -361,20 +310,13 @@ class DonghuaFunProvider : MainAPI() {
     private suspend fun loadFromApi(item: VodItem, url: String, showId: String): LoadResponse? {
         val title = item.vodName?.trim().takeUnless { it.isNullOrEmpty() } ?: return null
         val episodes = buildApiEpisodes(item, showId)
-        // No playable episodes from the API: let the original HTML load() handle it.
-        if (episodes.isEmpty()) {
-            DonghuafunLogger.w("[Load:API] showId=$showId ('$title') -> 0 playable episodes in API payload")
-            return null
-        }
+        if (episodes.isEmpty()) return null
 
         val description = cleanText(item.vodContent).ifEmpty { cleanText(item.vodBlurb) }
         val genres = extractGenres(item)
         val poster = posterOf(item)
         val yearValue = item.vodYear?.toIntOrNull()
 
-        DonghuafunLogger.d("[Load:API] showId=$showId ('$title') -> Built ${episodes.size} episodes via API")
-
-        // Same fields as the HTML load(): title, poster, plot, tags, year, episodes.
         return newAnimeLoadResponse(title, url, TvType.Anime) {
             this.posterUrl = poster
             this.plot = description.ifEmpty { null }
@@ -384,26 +326,20 @@ class DonghuaFunProvider : MainAPI() {
         }
     }
 
-    // =====================================================================
-    //  MAIN PAGE
-    // =====================================================================
-
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val catalogue = getCatalogue()
         if (catalogue.isNotEmpty()) {
+            DonghuafunLogger.d("[PATH_CHECK: MainPage] Using FAST API PATH for ${request.name}")
             val items = categoryItems(catalogue, request.name)
-            // HTML behaviour: "Most Popular" pages 40 at a time; the three filtered rows
-            // load everything they match on page 1 (the HTML path scanned 5 pages at once).
             val pageSize = if (request.name == "Most Popular") MAIN_PAGE_SIZE else Int.MAX_VALUE
             val from = (page - 1).toLong() * pageSize
             val slice = if (from >= items.size) emptyList()
             else items.drop(from.toInt()).take(pageSize).mapNotNull { toSearchResponse(it) }
             val hasNext = request.name == "Most Popular" && from + pageSize < items.size
-            DonghuafunLogger.d("[MainPage] '${request.name}' page=$page -> API path (${slice.size}/${items.size} items, hasNext=$hasNext)")
             return newHomePageResponse(request.name, slice, hasNext)
         }
-        // API unavailable -> original HTML scraper
-        DonghuafunLogger.w("[MainPage] '${request.name}' page=$page -> API unavailable, falling back to HTML path")
+        
+        DonghuafunLogger.d("[PATH_CHECK: MainPage] API Failed/Empty, using SLOW HTML PATH for ${request.name}")
         return getMainPageHtml(page, request)
     }
 
@@ -420,12 +356,10 @@ class DonghuaFunProvider : MainAPI() {
             val cached = mainPageCache[request.data]
             if (cached != null && System.currentTimeMillis() - cached.second < MAIN_PAGE_CACHE_TTL_MS) {
                 val filtered = filterByCategory(cached.first, request.name)
-                DonghuafunLogger.d("[MainPage:HTML] '${request.name}' page=1 -> HTML Cache HIT (${filtered.size} items)")
                 return newHomePageResponse(request.name, filtered, cached.first.isNotEmpty())
             }
         }
 
-        DonghuafunLogger.d("[MainPage:HTML] '${request.name}' page=$page -> Scraping HTML pages $startPage..$endPage")
         val items = mutableListOf<CachedCard>()
         val hasNextPage = AtomicBoolean(false)
 
@@ -434,10 +368,7 @@ class DonghuaFunProvider : MainAPI() {
                 async {
                     val pageUrl = if (p == 1) request.data else request.data.replace(".html", "/page/$p.html")
                     val doc = withTimeoutOrNull(NETWORK_TIMEOUT_MS) {
-                        try { app.get(pageUrl).document } catch (e: Exception) {
-                            DonghuafunLogger.e("[MainPage:HTML] Fetch failed: $pageUrl", e)
-                            null
-                        }
+                        try { app.get(pageUrl).document } catch (e: Exception) { null }
                     }
                     if (doc != null) {
                         val elements = doc.select("a[href*='/vod/detail/id/']")
@@ -459,41 +390,27 @@ class DonghuaFunProvider : MainAPI() {
         }
 
         val filtered = filterByCategory(distinct, request.name)
-        DonghuafunLogger.d("[MainPage:HTML] '${request.name}' page=$page -> Scraped ${filtered.size} items (hasNext=${hasNextPage.get()})")
         return newHomePageResponse(request.name, filtered, hasNextPage.get())
     }
-
-    // =====================================================================
-    //  SEARCH
-    // =====================================================================
 
     override suspend fun search(query: String): List<SearchResponse> {
         val q = query.trim()
         if (q.isEmpty()) return emptyList()
 
-        DonghuafunLogger.d("[Search] Query='$q' -> Step 1: Trying API search")
-        // 1) API search
         val encoded = URLEncoder.encode(q, "UTF-8")
         val apiHits = apiFetch("ac=detail&t=$DONGHUA_TYPE_ID&wd=$encoded")?.list.orEmpty()
         if (apiHits.isNotEmpty()) {
-            val mapped = apiHits.mapNotNull { toSearchResponse(it) }.distinctBy { it.url }
-            DonghuafunLogger.d("[Search] Query='$q' -> Step 1 (API search) succeeded with ${mapped.size} results")
-            return mapped
+            return apiHits.mapNotNull { toSearchResponse(it) }.distinctBy { it.url }
         }
 
-        // 2) Local filter over the cached catalogue (also matches Chinese / romanised names)
-        DonghuafunLogger.d("[Search] Query='$q' -> Step 1 returned 0 results, trying Step 2: Catalogue filter")
         val catalogue = getCatalogue()
         if (catalogue.isNotEmpty()) {
             val localHits = catalogue.filter { matchesQuery(it, q) }
                 .mapNotNull { toSearchResponse(it) }
                 .distinctBy { it.url }
-            DonghuafunLogger.d("[Search] Query='$q' -> Step 2 (Catalogue filter) returned ${localHits.size} results")
-            return localHits
+            if (localHits.isNotEmpty()) return localHits
         }
 
-        // 3) API fully unavailable -> original HTML crawl
-        DonghuafunLogger.w("[Search] Query='$q' -> API unavailable, falling back to Step 3: HTML crawl")
         return searchHtml(q)
     }
 
@@ -529,36 +446,27 @@ class DonghuaFunProvider : MainAPI() {
         }
 
         results.addAll(pageResults.flatten())
-        val distinct = results.distinctBy { it.url }
-        DonghuafunLogger.d("[Search:HTML] Query='$query' -> Found ${distinct.size} results")
-        return distinct
+        return results.distinctBy { it.url }
     }
-
-    // =====================================================================
-    //  LOAD
-    // =====================================================================
 
     override suspend fun load(url: String): LoadResponse {
         val showId = detailUrlToId(url)
-        DonghuafunLogger.d("[Load] URL=$url (showId='$showId')")
 
         if (showId.isNotEmpty()) {
             val item = apiFetch("ac=detail&ids=$showId")?.list?.firstOrNull()
             if (item != null) {
                 val response = loadFromApi(item, url, showId)
                 if (response != null) {
-                    DonghuafunLogger.d("[Load] showId=$showId -> Completed via API path")
+                    DonghuafunLogger.d("[PATH_CHECK: Details] Using FAST API PATH for ID: $showId")
                     return response
                 }
             }
         }
-        // API unavailable or item missing -> original HTML scraper
-        DonghuafunLogger.w("[Load] showId='$showId' -> Falling back to HTML scraper")
+        DonghuafunLogger.d("[PATH_CHECK: Details] API Failed/Missing, using SLOW HTML PATH for URL: $url")
         return loadHtml(url)
     }
 
     private suspend fun loadHtml(url: String): LoadResponse {
-        DonghuafunLogger.d("[Load:HTML] Fetching detail page: $url")
         val doc = withTimeoutOrNull(NETWORK_TIMEOUT_MS) { app.get(url).document }
             ?: throw ErrorLoadingException("Failed to load: $url")
         val showId = detailUrlToId(url)
@@ -601,13 +509,10 @@ class DonghuaFunProvider : MainAPI() {
 
         episodes.addAll(episodeMap.toSortedMap().values)
         if (episodes.isEmpty() && showId.isNotEmpty()) {
-            DonghuafunLogger.w("[Load:HTML] 0 episodes parsed for showId=$showId -> generating 50 backup EP links")
             for (n in 1..50) {
                 val epUrl = "$mainUrl/index.php/vod/play/id/$showId/sid/1/nid/$n.html"
                 episodes.add(newEpisode("Backup||$epUrl") { name = "EP$n" })
             }
-        } else {
-            DonghuafunLogger.d("[Load:HTML] '$title' -> Parsed ${episodes.size} episodes from ${tabs.size} tab(s)")
         }
 
         return newAnimeLoadResponse(title, url, TvType.Anime) {
@@ -618,10 +523,6 @@ class DonghuaFunProvider : MainAPI() {
             addEpisodes(DubStatus.None, episodes)
         }
     }
-
-    // =====================================================================
-    //  LINKS
-    // =====================================================================
 
     private fun buildFinalName(link: ExtractorLink, tabName: String, fromName: String): String {
         var baseName = if (link.source == this.name) link.name else link.source
@@ -652,10 +553,6 @@ class DonghuaFunProvider : MainAPI() {
         }.trim()
     }
 
-    /**
-     * Thread-safe link/subtitle sink with de-duplication.
-     * Extractors may call back from multiple coroutines at once.
-     */
     @Suppress("DEPRECATION", "DEPRECATION_ERROR")
     private inner class LinkCollector(
         val scope: CoroutineScope,
@@ -670,22 +567,16 @@ class DonghuaFunProvider : MainAPI() {
 
         fun emitSubtitle(sub: SubtitleFile) {
             if (!seenSubtitleUrls.add(sub.url)) return
-            DonghuafunLogger.d("[Collector] Subtitle emitted: lang='${sub.lang}', url='${sub.url}'")
             synchronized(subtitleLock) { subtitleCallback.invoke(sub) }
         }
 
         fun emit(link: ExtractorLink, tabName: String, fromName: String) {
             val finalName = buildFinalName(link, tabName, fromName)
             val uniqueKey = "$finalName-${link.quality}"
-            if (!seenCombos.add(uniqueKey)) {
-                DonghuafunLogger.d("[Collector] Duplicate link skipped: $uniqueKey")
-                return
-            }
+            if (!seenCombos.add(uniqueKey)) return
 
             linkFound.set(true)
-            DonghuafunLogger.d("[Collector] Link emitted: name='$finalName', quality=${link.quality}, type=${link.type}, url='${link.url}'")
 
-            // newExtractorLink is suspend, so it runs in a child of the enclosing coroutineScope.
             scope.launch {
                 val renamedLink = newExtractorLink(
                     link.source,
@@ -713,15 +604,22 @@ class DonghuaFunProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val isApiData = data.startsWith(API_DATA_PREFIX)
-        val rawSources = (if (isApiData) data.removePrefix(API_DATA_PREFIX) else data)
+        // Strip out the scheme/host that CloudStream may have prepended
+        val cleanData = data.removePrefix("$mainUrl/").removePrefix("/")
+        val isApiData = cleanData.startsWith(API_DATA_PREFIX)
+        
+        if (isApiData) {
+            DonghuafunLogger.d("[PATH_CHECK: Playback] Using FAST API PATH for video links")
+        } else {
+            DonghuafunLogger.d("[PATH_CHECK: Playback] Using SLOW HTML PATH for video links")
+        }
+
+        val rawSources = (if (isApiData) cleanData.removePrefix(API_DATA_PREFIX) else cleanData)
             .split(",,")
             .filter { it.isNotBlank() }
 
         val sources = if (isApiData) rawSources.distinct()
         else rawSources.distinctBy { it.split("||").getOrNull(1) ?: it }
-
-        DonghuafunLogger.d("[LoadLinks] Start -> mode=${if (isApiData) "API" else "HTML"}, sources=${sources.size}")
 
         val serverCounter = AtomicInteger(1)
         val semaphore = Semaphore(MAX_CONCURRENT_SOURCES)
@@ -738,23 +636,16 @@ class DonghuaFunProvider : MainAPI() {
                         } else {
                             val tabName = parts.getOrNull(0) ?: ""
                             val playUrl = parts.getOrNull(1) ?: return@withPermit
-                            DonghuafunLogger.d("[LoadLinks:HTML] Direct HTML source: tab='$tabName', playUrl='$playUrl'")
                             resolveViaPlayPage(tabName, playUrl, collector, serverCounter)
                         }
                     }
                 }
             }.awaitAll()
 
-            val result = collector.linkFound.get()
-            DonghuafunLogger.d("[LoadLinks] Finished -> linkFound=$result")
-            result
+            collector.linkFound.get()
         }
     }
 
-    /**
-     * API path for one source: resolve the value from vod_play_url directly.
-     * If nothing comes out, fall back to the play page (identical to the old behaviour).
-     */
     private suspend fun resolveApiSource(
         parts: List<String>,
         collector: LinkCollector,
@@ -765,16 +656,11 @@ class DonghuaFunProvider : MainAPI() {
         val playUrl = parts.getOrNull(2).orEmpty()
         if (value.isEmpty()) return
 
-        DonghuafunLogger.d("[LoadLinks:API] Resolving source: from='$from', value='$value', playUrl='$playUrl'")
         val tabName = serverTabName(from)
 
-        // GanjingWorld IDs are not playable without a direct m3u8 (same rule as before).
         val isGanjing = from.contains("ganjing", ignoreCase = true) ||
                 value.contains("ganjingworld.com", ignoreCase = true)
-        if (isGanjing && !value.contains(".m3u8", ignoreCase = true)) {
-            DonghuafunLogger.d("[LoadLinks:API] Skipped GanjingWorld non-m3u8 entry: from='$from', value='$value'")
-            return
-        }
+        if (isGanjing && !value.contains(".m3u8", ignoreCase = true)) return
 
         val got = AtomicBoolean(false)
         val linkCallback: (ExtractorLink) -> Unit = { link ->
@@ -788,12 +674,11 @@ class DonghuaFunProvider : MainAPI() {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            DonghuafunLogger.e("[LoadLinks:API] Exception in resolveApiValue for '$from': ${e.message}", e)
             // fall through to the HTML fallback
         }
 
         if (!got.get() && playUrl.isNotBlank()) {
-            DonghuafunLogger.w("[LoadLinks:API] Source '$from' yielded 0 links -> falling back to HTML play page: $playUrl")
+            DonghuafunLogger.d("[PATH_CHECK: Playback Fallback] API yielded 0 links for '$from', falling back to HTML play page")
             resolveViaPlayPage(tabName, playUrl, collector, serverCounter)
         }
     }
@@ -816,7 +701,6 @@ class DonghuaFunProvider : MainAPI() {
                     value.startsWith("http") -> value
                     else -> "https://www.dailymotion.com/video/$value"
                 }
-                DonghuafunLogger.d("[LoadLinks:API] -> Dailymotion extractor: $normalized")
                 withTimeoutOrNull(EXTRACTOR_TIMEOUT_MS) {
                     loadExtractor(normalized, mainUrl, subtitleCallback, callback)
                 }
@@ -824,37 +708,27 @@ class DonghuaFunProvider : MainAPI() {
 
             fromLc.contains("rumble") || value.contains("rumble.com", ignoreCase = true) -> {
                 val rumbleUrl = if (value.startsWith("http")) value else "https://rumble.com/embed/$value"
-                DonghuafunLogger.d("[LoadLinks:API] -> Rumble extractor: $rumbleUrl")
                 withTimeoutOrNull(EXTRACTOR_TIMEOUT_MS) {
-                    Rumble().getUrl(rumbleUrl, referer, subtitleCallback, callback)
+                    // Handled directly natively via Rumble class logic natively inside CloudStream framework
+                    loadExtractor(rumbleUrl, referer, subtitleCallback, callback)
                 }
             }
 
             value.contains(".m3u8", ignoreCase = true) -> {
                 val extractorUrl = if (value.startsWith("http")) "https://play.donghuafun.com/m3u8/?url=$value" else value
-                DonghuafunLogger.d("[LoadLinks:API] -> M3U8 extractor: $extractorUrl")
                 withTimeoutOrNull(EXTRACTOR_TIMEOUT_MS) {
                     loadExtractor(extractorUrl, "https://donghuafun.com/", subtitleCallback, callback)
                 }
             }
 
             value.startsWith("http") -> {
-                DonghuafunLogger.d("[LoadLinks:API] -> Generic loadExtractor: $value")
                 withTimeoutOrNull(EXTRACTOR_TIMEOUT_MS) {
                     loadExtractor(value, referer, subtitleCallback, callback)
                 }
             }
-
-            else -> {
-                DonghuafunLogger.d("[LoadLinks:API] -> Bare ID '$value' (from='$from') unhandled directly, triggering play-page fallback")
-            }
         }
     }
 
-    /**
-     * Original HTML path: fetch the play page, read player_aaaa, decode and route by server type.
-     * Used for legacy episode data and as the fallback when the API value does not resolve.
-     */
     @Suppress("DEPRECATION", "DEPRECATION_ERROR")
     private suspend fun resolveViaPlayPage(
         tabName: String,
@@ -862,13 +736,9 @@ class DonghuaFunProvider : MainAPI() {
         collector: LinkCollector,
         serverCounter: AtomicInteger
     ) {
-        DonghuafunLogger.d("[LoadLinks:HTML] Fetching play page (tab='$tabName'): $detailPageUrl")
         val headers = mapOf("User-Agent" to USER_AGENT, "Referer" to detailPageUrl, "Origin" to mainUrl)
         val response = withTimeoutOrNull(NETWORK_TIMEOUT_MS) {
-            try { app.get(detailPageUrl, headers = headers) } catch (e: Exception) {
-                DonghuafunLogger.e("[LoadLinks:HTML] Failed to fetch $detailPageUrl: ${e.message}", e)
-                null
-            }
+            try { app.get(detailPageUrl, headers = headers) } catch (e: Exception) { null }
         } ?: return
 
         val html = response.text
@@ -878,11 +748,7 @@ class DonghuaFunProvider : MainAPI() {
             .mapNotNull { m -> RE_DM_TOKEN.find(m.groupValues[1])?.groupValues?.get(1) }
             .firstOrNull()
 
-        val playerJson = RE_PLAYER_JSON.find(html)?.groupValues?.get(1)
-        if (playerJson == null) {
-            DonghuafunLogger.w("[LoadLinks:HTML] player_aaaa not found on $detailPageUrl (htmlLen=${html.length})")
-            return
-        }
+        val playerJson = RE_PLAYER_JSON.find(html)?.groupValues?.get(1) ?: return
 
         var rawUrl = RE_URL.find(playerJson)?.groupValues?.get(1)?.replace("\\/", "/") ?: ""
         val from = RE_FROM.find(playerJson)?.groupValues?.get(1) ?: ""
@@ -893,8 +759,6 @@ class DonghuaFunProvider : MainAPI() {
         } else if (encrypt == 2) {
             rawUrl = URLDecoder.decode(String(Base64.decode(rawUrl, Base64.DEFAULT)), "UTF-8")
         }
-
-        DonghuafunLogger.d("[LoadLinks:HTML] player_aaaa: from='$from', encrypt=$encrypt, rawUrl='$rawUrl', dmToken=$dailymotionToken")
 
         val subUrlRaw = RE_SUB_RAW.find(playerJson)?.groupValues?.get(1)?.replace("\\/", "/") ?: ""
         if (subUrlRaw.isNotEmpty()) {
@@ -930,7 +794,6 @@ class DonghuaFunProvider : MainAPI() {
         val isM3u8 = rawUrl.contains(".m3u8", ignoreCase = true)
 
         if ((rawUrl.contains("ganjingworld.com", ignoreCase = true) || from.contains("ganjing", ignoreCase = true)) && !isM3u8) {
-            DonghuafunLogger.d("[LoadLinks:HTML] Skipped GanjingWorld non-m3u8 entry: from='$from', rawUrl='$rawUrl'")
             return
         }
 
@@ -938,7 +801,6 @@ class DonghuaFunProvider : MainAPI() {
 
         when {
             dailymotionToken != null -> {
-                DonghuafunLogger.d("[LoadLinks:HTML] -> Dailymotion iframe token: $dailymotionToken")
                 withTimeoutOrNull(EXTRACTOR_TIMEOUT_MS) {
                     loadExtractor("https://www.dailymotion.com/video/$dailymotionToken", mainUrl, subCallback, collectionCallback)
                 }
@@ -948,27 +810,23 @@ class DonghuaFunProvider : MainAPI() {
                 val normalizedUrl = if (videoIdMatch != null) "https://www.dailymotion.com/video/${videoIdMatch.groupValues[1]}"
                 else if (rawUrl.startsWith("http")) rawUrl else "https://www.dailymotion.com/video/$rawUrl"
 
-                DonghuafunLogger.d("[LoadLinks:HTML] -> Dailymotion from='$from': $normalizedUrl")
                 withTimeoutOrNull(EXTRACTOR_TIMEOUT_MS) {
                     loadExtractor(normalizedUrl, mainUrl, subCallback, collectionCallback)
                 }
             }
             rawUrl.contains("rumble.com", ignoreCase = true) || from.contains("rumble", ignoreCase = true) -> {
                 val finalRumbleUrl = if (rawUrl.startsWith("http")) rawUrl else "https://rumble.com/embed/$rawUrl"
-                DonghuafunLogger.d("[LoadLinks:HTML] -> Rumble extractor: $finalRumbleUrl")
                 withTimeoutOrNull(EXTRACTOR_TIMEOUT_MS) {
-                    Rumble().getUrl(finalRumbleUrl, detailPageUrl, subCallback, collectionCallback)
+                    loadExtractor(finalRumbleUrl, detailPageUrl, subCallback, collectionCallback)
                 }
             }
             isM3u8 -> {
                 val extractorUrl = if (rawUrl.startsWith("http")) "https://play.donghuafun.com/m3u8/?url=$rawUrl" else rawUrl
-                DonghuafunLogger.d("[LoadLinks:HTML] -> M3U8 extractor: $extractorUrl")
                 withTimeoutOrNull(EXTRACTOR_TIMEOUT_MS) {
                     loadExtractor(extractorUrl, "https://donghuafun.com/", subCallback, collectionCallback)
                 }
             }
             rawUrl.isNotEmpty() -> {
-                DonghuafunLogger.d("[LoadLinks:HTML] -> Generic loadExtractor: $rawUrl")
                 val loaded = withTimeoutOrNull(EXTRACTOR_TIMEOUT_MS) {
                     loadExtractor(rawUrl, detailPageUrl, subCallback, collectionCallback)
                 }
@@ -976,7 +834,6 @@ class DonghuaFunProvider : MainAPI() {
                     val hostName = from.ifEmpty { "Server ${serverCounter.getAndIncrement()}" }
                         .replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.getDefault()) else it.toString() }
 
-                    DonghuafunLogger.d("[LoadLinks:HTML] -> Direct VIDEO fallback link: host='$hostName', url='$rawUrl'")
                     collector.scope.launch {
                         val fallbackLink = newExtractorLink(name, hostName, rawUrl, ExtractorLinkType.VIDEO) {
                             this.headers = mapOf("User-Agent" to USER_AGENT, "Referer" to "https://donghuafun.com/", "Origin" to "https://donghuafun.com")
@@ -989,10 +846,6 @@ class DonghuaFunProvider : MainAPI() {
             }
         }
     }
-
-    // =====================================================================
-    //  HTML PARSING HELPERS (fallback path)
-    // =====================================================================
 
     private fun parseShowCardsRaw(doc: Document): List<CachedCard> {
         return doc.select("a[href*='/vod/detail/id/']")
@@ -1020,11 +873,12 @@ class DonghuaFunProvider : MainAPI() {
     private fun filterByCategory(cached: List<CachedCard>, categoryName: String): List<SearchResponse> {
         return cached.filter { card ->
             val text = card.containerText
-            val containsTrailer = TRAILER_KEYWORDS.any { text.contains(it, ignoreCase = true) }
+            val isUpcomingCard = TRAILER_KEYWORDS.any { text.contains(it, ignoreCase = true) } &&
+                    !RE_STARTED_REMARK.containsMatchIn(text)
             when (categoryName) {
-                "Coming Soon" -> containsTrailer
-                "Recently Updated" -> !containsTrailer
-                "Movies" -> MOVIE_KEYWORDS.any { text.contains(it, ignoreCase = true) } && !containsTrailer
+                "Coming Soon" -> isUpcomingCard
+                "Recently Updated" -> !isUpcomingCard
+                "Movies" -> MOVIE_KEYWORDS.any { text.contains(it, ignoreCase = true) } && !isUpcomingCard
                 else -> true
             }
         }.map { it.response }
@@ -1049,13 +903,14 @@ class DonghuaFunProvider : MainAPI() {
                     else -> a
                 }
                 val cardText = container.text()
-                val containsTrailerKeyword = TRAILER_KEYWORDS.any { keyword -> cardText.contains(keyword, ignoreCase = true) }
+                val isUpcomingCard = TRAILER_KEYWORDS.any { keyword -> cardText.contains(keyword, ignoreCase = true) } &&
+                        !RE_STARTED_REMARK.containsMatchIn(cardText)
                 val containsMovieKeyword = MOVIE_KEYWORDS.any { keyword -> cardText.contains(keyword, ignoreCase = true) }
 
                 when {
-                    isComingSoon -> containsTrailerKeyword
-                    isRecentlyUpdated -> !containsTrailerKeyword
-                    isMovie -> containsMovieKeyword && !containsTrailerKeyword
+                    isComingSoon -> isUpcomingCard
+                    isRecentlyUpdated -> !isUpcomingCard
+                    isMovie -> containsMovieKeyword && !isUpcomingCard
                     else -> true
                 }
             }
