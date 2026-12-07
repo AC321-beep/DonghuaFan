@@ -1,10 +1,12 @@
 package com.donghuafun
 
-import android.util.Log
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
 import kotlinx.coroutines.withTimeoutOrNull
 import java.net.URLDecoder
+import com.donghuafun.DonghuafunPlugin.Companion.dLog
+import com.donghuafun.DonghuafunPlugin.Companion.eLog
+import com.donghuafun.DonghuafunPlugin.Companion.wLog
 
 class DonghuaFunExtractor : ExtractorApi() {
     override val name = "DonghuaFun Player"
@@ -13,6 +15,7 @@ class DonghuaFunExtractor : ExtractorApi() {
 
     companion object {
         private const val TAG = "DonghuaFunExt"
+        
         private val GANJING_HEADERS = mapOf(
             "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
             "Origin" to "https://www.ganjingworld.com",
@@ -28,12 +31,13 @@ class DonghuaFunExtractor : ExtractorApi() {
             "Accept" to "*/*"
         )
 
-        private fun headersFor(url: String): Pair, String> = when {
-            url.contains("ganjingworld.com", ignoreCase = true) ->
-                GANJING_HEADERS to "https://www.ganjingworld.com/"
-            url.contains("donghuafun.com", ignoreCase = true) ->
-                WEB_SPOOF_HEADERS to "https://play.donghuafun.com/"
-            else -> DIRECT_HEADERS to ""
+        // Using standard return constructors rather than implicit generics to satisfy the action runner compiler
+        private fun getExtractorContext(url: String): Pair, String> {
+            return when {
+                url.contains("ganjingworld.com", ignoreCase = true) -> Pair(GANJING_HEADERS, "https://www.ganjingworld.com/")
+                url.contains("donghuafun.com", ignoreCase = true) -> Pair(WEB_SPOOF_HEADERS, "https://play.donghuafun.com/")
+                else -> Pair(DIRECT_HEADERS, "")
+            }
         }
     }
 
@@ -43,19 +47,21 @@ class DonghuaFunExtractor : ExtractorApi() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
-        Log.d(TAG, "DonghuaFunExtractor: Init interception for -> $url")
+        dLog(TAG, "DonghuaFunExtractor: Init interception for -> $url")
         val rawUrl = if (url.contains("?url=")) url.substringAfter("?url=") else url
         val m3u8Url = try {
             if (rawUrl.startsWith("http")) rawUrl else URLDecoder.decode(rawUrl, "UTF-8")
         } catch (e: Exception) {
-            Log.e(TAG, "DonghuaFunExtractor: Failed to decode URL query, reverting to raw", e)
+            eLog(TAG, "DonghuaFunExtractor: Failed to decode URL query, reverting to raw", e)
             rawUrl
         }
 
-        val (headers, chosenReferer) = headersFor(m3u8Url)
+        val contextPair = getExtractorContext(m3u8Url)
+        val headers = contextPair.first
+        val chosenReferer = contextPair.second
         val extractorName = this.name
         
-        Log.d(TAG, "DonghuaFunExtractor: Pushing Master M3U8 -> $m3u8Url")
+        dLog(TAG, "DonghuaFunExtractor: Pushing Master M3U8 -> $m3u8Url")
 
         callback.invoke(
             newExtractorLink(
@@ -97,12 +103,12 @@ class GanjingWorld : ExtractorApi() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
-        Log.d(TAG, "GanjingWorld Extractor: Fetching native HTML for payload -> $url")
+        dLog(TAG, "GanjingWorld Extractor: Fetching native HTML for payload -> $url")
         val html = withTimeoutOrNull(FETCH_TIMEOUT_MS) {
             try {
                 app.get(url, referer = referer ?: mainUrl).text
             } catch (e: Exception) {
-                Log.e(TAG, "GanjingWorld Extractor: Failed to fetch iframe HTML", e)
+                eLog(TAG, "GanjingWorld Extractor: Failed to fetch iframe HTML", e)
                 null
             }
         } ?: return
@@ -110,7 +116,7 @@ class GanjingWorld : ExtractorApi() {
         val m3u8Match = RE_M3U8.find(html)?.value?.replace("\\/", "/")
 
         if (m3u8Match != null) {
-            Log.d(TAG, "GanjingWorld Extractor: Submitting M3U8 string match -> $m3u8Match")
+            dLog(TAG, "GanjingWorld Extractor: Submitting M3U8 string match -> $m3u8Match")
             callback.invoke(
                 newExtractorLink(name, "$name (Auto)", m3u8Match, ExtractorLinkType.M3U8) {
                     this.referer = referer ?: mainUrl
@@ -121,7 +127,7 @@ class GanjingWorld : ExtractorApi() {
         } else {
             val videoMatch = RE_MP4.find(html)?.value?.replace("\\/", "/")
             if (videoMatch != null) {
-                Log.d(TAG, "GanjingWorld Extractor: Submitting MP4 fallback match -> $videoMatch")
+                dLog(TAG, "GanjingWorld Extractor: Submitting MP4 fallback match -> $videoMatch")
                 callback.invoke(
                     newExtractorLink(name, name, videoMatch, ExtractorLinkType.VIDEO) {
                         this.referer = referer ?: mainUrl
@@ -129,7 +135,7 @@ class GanjingWorld : ExtractorApi() {
                     }
                 )
             } else {
-                Log.w(TAG, "GanjingWorld Extractor: No video match string found in HTML body")
+                wLog(TAG, "GanjingWorld Extractor: No video match string found in HTML body")
             }
         }
     }
@@ -161,7 +167,7 @@ class Rumble : ExtractorApi() {
         callback: (ExtractorLink) -> Unit
     ) {
         if (url.endsWith(".mp4", ignoreCase = true) || url.endsWith(".m3u8", ignoreCase = true)) {
-            Log.d(TAG, "Rumble Extractor: Detected bypass parameter, routing as direct file")
+            dLog(TAG, "Rumble Extractor: Detected bypass parameter, routing as direct file")
             val linkType = if (url.endsWith(".m3u8", ignoreCase = true))
                 ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
 
@@ -171,12 +177,12 @@ class Rumble : ExtractorApi() {
             return
         }
 
-        Log.d(TAG, "Rumble Extractor: Initializing extraction frame request -> $url")
+        dLog(TAG, "Rumble Extractor: Initializing extraction frame request -> $url")
         val html = withTimeoutOrNull(FETCH_TIMEOUT_MS) {
             try {
                 app.get(url, referer = referer ?: mainUrl).text
             } catch (e: Exception) {
-                Log.e(TAG, "Rumble Extractor: Error while fetching webpage body", e)
+                eLog(TAG, "Rumble Extractor: Error while fetching webpage body", e)
                 null
             }
         } ?: return
@@ -198,7 +204,7 @@ class Rumble : ExtractorApi() {
 
             if (scrapedUrls.add(cleanUrl)) {
                 if (cleanUrl.contains(".m3u8", ignoreCase = true)) {
-                    Log.d(TAG, "Rumble Extractor: STAGE 1 Emitting master M3U8 string immediately")
+                    dLog(TAG, "Rumble Extractor: STAGE 1 Emitting master M3U8 string immediately")
                     callback.invoke(
                         newExtractorLink(name, "$name (Auto)", cleanUrl, ExtractorLinkType.M3U8) {
                             this.referer = url
@@ -211,12 +217,12 @@ class Rumble : ExtractorApi() {
                             M3u8Helper.generateM3u8(name, cleanUrl, url)
                         }
                     } catch (e: Exception) {
-                        Log.e(TAG, "Rumble Extractor: Secondary variant split timeout", e)
+                        eLog(TAG, "Rumble Extractor: Secondary variant split timeout", e)
                         null
                     }
 
                     variants?.forEach { 
-                        Log.d(TAG, "Rumble Extractor: Emitting STAGE 2 M3U8 breakdown quality track -> ${it.quality}")
+                        dLog(TAG, "Rumble Extractor: Emitting STAGE 2 M3U8 breakdown quality track -> ${it.quality}")
                         callback.invoke(it) 
                     }
 
@@ -232,7 +238,7 @@ class Rumble : ExtractorApi() {
                     val displayLabel = if (qualityInt != Qualities.Unknown.value)
                         "$name ${qualityInt}p" else name
                     
-                    Log.d(TAG, "Rumble Extractor: Discovered MP4 alternative string -> $displayLabel")
+                    dLog(TAG, "Rumble Extractor: Discovered MP4 alternative string -> $displayLabel")
                     callback(
                         newExtractorLink(name, displayLabel, cleanUrl, ExtractorLinkType.VIDEO) {
                             this.referer = url
