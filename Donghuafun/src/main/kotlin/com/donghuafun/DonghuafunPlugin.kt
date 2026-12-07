@@ -10,7 +10,10 @@ class DonghuafunPlugin : Plugin() {
         // Register your provider
         registerMainAPI(DonghuaFunProvider())
         
-        // Register your new custom extractor
+        // Register all available extractors locally so CloudStream can intercept 
+        // global unmapped requests without dropping payload traces.
         registerExtractorAPI(DonghuaFunExtractor())
+        registerExtractorAPI(GanjingWorld())
+        registerExtractorAPI(Rumble())
     }
 }
