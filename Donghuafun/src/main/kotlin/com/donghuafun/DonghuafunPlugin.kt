@@ -33,6 +33,7 @@ object DonghuafunLogger {
     }
 
     fun d(msg: String) {
+        // Output as Error (E) so it bypasses strict Logcat filters easily
         if (isVerbose) Log.e(TAG, msg)
     }
 
@@ -41,7 +42,9 @@ object DonghuafunLogger {
     }
 
     fun e(msg: String, tr: Throwable? = null) {
-        if (tr != null) Log.e(TAG, msg, tr) else Log.e(TAG, msg)
+        if (isVerbose) {
+            if (tr != null) Log.e(TAG, msg, tr) else Log.e(TAG, msg)
+        }
     }
 }
 
