@@ -405,8 +405,6 @@ object ReelFrenClient {
         return "${ReelFrenConfig.REEL_SITE}/explore?${p.joinToString("&")}"
     }
 
-    fun detailUrl(slug: String, id: String) = "${apiBase()}/api/detail?provider=${query(slug)}&id=${query(id)}&lang=en"
-
     fun detailHtmlUrl(slug: String, id: String) = "${ReelFrenConfig.REEL_SITE}/drama/${query(slug)}/${query(id)}?lang=en"
 
     fun videoUrl(slug: String, id: String, ep: Int, server: Int = 1) = "${apiBase()}/api/video?provider=${query(slug)}&id=${query(id)}&ep=$ep&lang=en&server=$server&cv=$currentApiVersion"
@@ -541,7 +539,6 @@ object ReelFrenClient {
 
         if (isApiCall && result.code in 502..504) return result
 
-        // Fast-fail on explicit client/auth/not-found errors without triggering a 71s CF solve
         val isChallenge = ReelFrenCloudflare.isChallengeResponse(result.text)
         if (!isChallenge && result.code in listOf(400, 401, 403, 404, 405)) {
             return FetchResult(result.code, result.text, result.errorMsg.ifBlank { "HTTP ${result.code}" })
@@ -559,7 +556,6 @@ object ReelFrenClient {
 
         if (!isChallenge && (result.text.isNotEmpty() || result.code in 200..299)) return result
 
-        // Do not trigger a CF solve if an empty non-challenge response arrived while clearance already exists
         val existingCookie = ReelFrenStore.cookie(targetHost).ifBlank { ReelFrenStore.cookie(siteHost) }
         if (!isChallenge && existingCookie.isNotBlank() && result.code > 0) {
             return FetchResult(result.code, result.text, "Empty response with existing clearance")
@@ -677,7 +673,7 @@ object ReelFrenClient {
         return htmlItems
     }
 
-  suspend fun detail(slug: String, id: String): DetailInfo? {
+    suspend fun detail(slug: String, id: String): DetailInfo? {
         ReelFrenLog.d("Client.detail", "Step 1: HTML - Attempting HTML detail fetch for id=$id")
         val htmlUrl = detailHtmlUrl(slug, id)
         val htmlRes = getDetailed(htmlUrl, isApiCall = false)
@@ -722,6 +718,38 @@ object ReelFrenClient {
             ReelFrenLog.d("Client.detail", "Step 2: Search Fallback FAILED - No Matches Found.")
         }
 
+        return null
+    }
+
+    suspend fun playback(slug: String, id: String, ep: Int, serverId: Int): PlaybackInfo? {
+        ReelFrenLog.d("Client.playback", "Step 1: API - Attempting API playback for slug=$slug, ep=$ep, server=$serverId")
+        val url = videoUrl(slug, id, ep, serverId)
+        val res = getDetailed(url, isApiCall = true)
+
+        val preview = if (res.text.length <= 140) res.text else "${res.text.take(140)}..."
+        ReelFrenLog.d("Client.playback", "API Playback Response - server=$serverId code=${res.code} size=${res.text.length} err=${res.errorMsg} body=$preview")
+
+        if (res.code == 200 && res.text.isNotEmpty()) {
+            val info = ReelFrenParse.playback(res.text, serverId)
+            if (info != null && info.qualities.isNotEmpty()) {
+                ReelFrenLog.d("Client.playback", "Step 1: API SUCCESS - server=$serverId parsedQualities=${info.qualities.size}")
+                return info
+            }
+        }
+
+        ReelFrenLog.d("Client.playback", "Step 2: HTML Fallback - API playback failed/empty. Attempting HTML fetch for ep=$ep")
+        val htmlUrl = ReelFrenUrl.episode(slug, id, ep)
+        val htmlRes = getDetailed(htmlUrl, isApiCall = false)
+
+        if (htmlRes.code == 200 && htmlRes.text.isNotEmpty()) {
+            val info = ReelFrenParse.playbackHtml(htmlRes.text, serverId, ep)
+            if (info != null && info.qualities.isNotEmpty()) {
+                ReelFrenLog.d("Client.playback", "Step 2: HTML Fallback SUCCESS - server=$serverId parsedQualities=${info.qualities.size}")
+                return info
+            }
+        }
+
+        ReelFrenLog.d("Client.playback", "Step 2: HTML Fallback FAILED - No video found in HTML for ep=$ep.")
         return null
     }
 
