@@ -7,8 +7,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import org.jsoup.Jsoup
@@ -48,6 +48,7 @@ open class DonghuastreamProvider : MainAPI() {
 
     // Robust Date Regexes
     private val dateRegex = Regex("""([a-zA-Z]{3,}\s+\d{1,2},\s+\d{4}|\d{1,2}\s+[a-zA-Z]{3,}\s+\d{4}|\d{4}-\d{2}-\d{2})""")
+    private val isoDateRegex = Regex("""^\d{4}-\d{2}-\d{2}$""")
     private val relativeDateRegex = Regex("""(?i)\d+\s+(mins?|hours?|days?|weeks?|months?|years?)\s+ago""")
 
     private data class ParsedCard(
@@ -341,6 +342,20 @@ open class DonghuastreamProvider : MainAPI() {
             .firstOrNull { it.isNotEmpty() && it.all(Char::isDigit) }
     }
 
+    private fun extractEpisodePageDate(document: Document): String? {
+        val visibleDate = document.selectFirst(".lm .year .updated, .updated, time[itemprop=datePublished]")?.text()?.trim()
+        if (!visibleDate.isNullOrBlank()) return visibleDate
+
+        val metaPublished = document.selectFirst("meta[property=article:published_time]")?.attr("content")?.trim()
+        if (!metaPublished.isNullOrBlank()) {
+            dateRegex.find(metaPublished)?.value?.trim()?.let { return it }
+        }
+
+        val yearText = document.selectFirst(".lm .year")?.text().orEmpty()
+        return dateRegex.find(yearText)?.value?.trim()
+            ?: relativeDateRegex.find(yearText)?.value?.trim()
+    }
+
     private fun extractSeriesUrl(document: Document, currentUrl: String): String? {
         val rootUrl = normalizeUrl(mainUrl)
         val candidates = buildList {
@@ -374,26 +389,62 @@ open class DonghuastreamProvider : MainAPI() {
         }
     }
 
-    private fun findCachedLatestEpisode(
+    private fun findCachedLatestEntry(
         seriesPostId: String?,
         canonicalUrl: String,
         title: String
-    ): Episode? {
-        val cached = seriesPostId?.let { latestEpByPostId[it] }
+    ): CachedLatestEpisode? {
+        return seriesPostId?.let { latestEpByPostId[it] }
             ?: latestEpBySeriesUrl[canonicalUrl]
             ?: normalizeTitleKey(title).takeIf { it.isNotBlank() }?.let { key ->
                 latestEpByTitleKey[key]?.takeIf { candidate ->
                     seriesPostId == null || candidate.postId == null || candidate.postId == seriesPostId
                 }
             }
-            ?: return null
+    }
 
-        return buildEpisode(
+    private fun isEpisodeMissing(existing: List<Episode>, candidate: Episode): Boolean {
+        val normUrl = normalizeUrl(candidate.data)
+        if (existing.any { normalizeUrl(it.data) == normUrl }) return false
+        if (candidate.episode != null && existing.any { it.episode == candidate.episode }) return false
+        return true
+    }
+
+    private suspend fun fetchStandaloneEpisodeExtras(cached: CachedLatestEpisode): List<Episode> {
+        val fallbackEp = buildEpisode(
             href = cached.url,
             rawTitle = cached.rawTitle,
             posterUrl = cached.posterUrl ?: "",
             extractedDate = null
         )
+
+        val epDoc = withTimeoutOrNull(8_000L) {
+            try {
+                app.get(cached.url, headers = defaultHeaders, cacheTime = 0).document
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+        } ?: return listOf(fallbackEp)
+
+        val sidebarEpisodes = parseEpisodes(getEpisodesElements(epDoc))
+        val epRawTitle = epDoc.selectFirst("h1.entry-title")?.text()?.trim()?.takeIf { it.isNotBlank() }
+            ?: cached.rawTitle
+        val epPoster = epDoc.selectFirst(".tb img, .single-info .thumb img")?.getImageAttr()?.let(::fixUrlNull)
+            ?: epDoc.selectFirst("meta[property=og:image]")?.attr("content")?.trim()
+            ?: cached.posterUrl
+            ?: ""
+        val epDate = extractEpisodePageDate(epDoc)
+
+        val currentEp = buildEpisode(
+            href = cached.url,
+            rawTitle = epRawTitle,
+            posterUrl = epPoster,
+            extractedDate = epDate
+        )
+
+        return mergeEpisodes(sidebarEpisodes, listOf(currentEp))
     }
 
     private fun mergeEpisodes(primary: List<Episode>, extras: List<Episode>): List<Episode> {
@@ -451,7 +502,7 @@ open class DonghuastreamProvider : MainAPI() {
             val epPoster = document.selectFirst(".tb img, .single-info .thumb img")?.getImageAttr()?.let(::fixUrlNull)
                 ?: document.selectFirst("meta[property=og:image]")?.attr("content")?.trim()
                 ?: ""
-            val epDate = document.selectFirst(".lm .year .updated, .updated, time[itemprop=datePublished]")?.text()?.trim()
+            val epDate = extractEpisodePageDate(document)
 
             val currentEpisode = buildEpisode(
                 href = url,
@@ -508,12 +559,23 @@ open class DonghuastreamProvider : MainAPI() {
         val seriesPostId = extractSeriesPostId(document)
         val seriesEpisodes = parseEpisodes(getEpisodesElements(document))
 
-        // Merge Layer 1 / Option B cached homepage episode + Layer 2 redirect extras
-        val allExtras = buildList {
-            addAll(extraEpisodes)
-            findCachedLatestEpisode(seriesPostId, canonicalUrl, title)?.let { add(it) }
+        // First merge any Layer 2 redirect extras (which already include dates)
+        var episodes = mergeEpisodes(seriesEpisodes, extraEpisodes)
+
+        // If a newer standalone episode from homepage is still missing, fetch its page once for the real date + sidebar
+        val cachedLatest = findCachedLatestEntry(seriesPostId, canonicalUrl, title)
+        if (cachedLatest != null) {
+            val probeEpisode = buildEpisode(
+                href = cachedLatest.url,
+                rawTitle = cachedLatest.rawTitle,
+                posterUrl = cachedLatest.posterUrl ?: "",
+                extractedDate = null
+            )
+            if (isEpisodeMissing(episodes, probeEpisode)) {
+                val standaloneExtras = fetchStandaloneEpisodeExtras(cachedLatest)
+                episodes = mergeEpisodes(episodes, standaloneExtras)
+            }
         }
-        val episodes = mergeEpisodes(seriesEpisodes, allExtras)
 
         return if (!isMovieType || episodes.size > 1) {
             newTvSeriesLoadResponse(title, canonicalUrl, TvType.Anime, episodes) {
@@ -575,7 +637,8 @@ open class DonghuastreamProvider : MainAPI() {
             this.posterUrl = posterUrl
 
             if (!extractedDate.isNullOrBlank()) {
-                this.addDate(extractedDate, format = "MMMM d, yyyy")
+                val format = if (isoDateRegex.matches(extractedDate)) "yyyy-MM-dd" else "MMMM d, yyyy"
+                this.addDate(extractedDate, format = format)
                 this.description = extractedDate
             }
         }
