@@ -677,20 +677,8 @@ object ReelFrenClient {
         return htmlItems
     }
 
-    suspend fun detail(slug: String, id: String): DetailInfo? {
-        ReelFrenLog.d("Client.detail", "Step 1: API - Attempting API fetch for id=$id")
-        val apiUrl = detailUrl(slug, id)
-        val apiRes = getDetailed(apiUrl, isApiCall = true)
-        ReelFrenLog.d("Client.detail", "API Response - Code: ${apiRes.code}, Size: ${apiRes.text.length}, Error: ${apiRes.errorMsg}")
-
-        var parsed = apiRes.text.takeIf { it.isNotEmpty() }?.let { ReelFrenParse.detail(it) }
-
-        if (parsed != null && parsed.title.isNotEmpty() && parsed.episodes > 0) {
-            ReelFrenLog.d("Client.detail", "Step 1: API SUCCESS - Parsed Title: '${parsed.title}', Episodes: ${parsed.episodes}")
-            return parsed
-        }
-
-        ReelFrenLog.d("Client.detail", "Step 2: HTML Fallback - API detail failed/empty. Attempting HTML fetch for id=$id")
+  suspend fun detail(slug: String, id: String): DetailInfo? {
+        ReelFrenLog.d("Client.detail", "Step 1: HTML - Attempting HTML detail fetch for id=$id")
         val htmlUrl = detailHtmlUrl(slug, id)
         val htmlRes = getDetailed(htmlUrl, isApiCall = false)
         ReelFrenLog.d("Client.detail", "HTML Detail Response - Code: ${htmlRes.code}, Size: ${htmlRes.text.length}, Error: ${htmlRes.errorMsg}")
@@ -699,29 +687,29 @@ object ReelFrenClient {
         val is404 = htmlStr.isEmpty() || htmlStr.contains("404 Not Found", ignoreCase = true) || htmlRes.code == 404
 
         if (!is404) {
-            parsed = ReelFrenParse.detailHtml(htmlStr, slug, id)
-            if (parsed != null && parsed.title.isNotEmpty() && parsed.episodes > 0) {
-                ReelFrenLog.d("Client.detail", "Step 2: HTML Fallback SUCCESS - Parsed Title: '${parsed.title}', Episodes: ${parsed.episodes}")
-                return parsed
+            val parsedHtml = ReelFrenParse.detailHtml(htmlStr, slug, id)
+            if (parsedHtml != null && parsedHtml.title.isNotEmpty() && parsedHtml.episodes > 0) {
+                ReelFrenLog.d("Client.detail", "Step 1: HTML SUCCESS - Parsed Title: '${parsedHtml.title}', Episodes: ${parsedHtml.episodes}")
+                return parsedHtml
             } else {
-                ReelFrenLog.d("Client.detail", "Step 2: HTML Fallback FAILED - Parser returned null or incomplete data.")
+                ReelFrenLog.d("Client.detail", "Step 1: HTML FAILED - Parser returned null or incomplete data.")
             }
         } else {
-            ReelFrenLog.d("Client.detail", "Step 2: HTML Fallback FAILED - Site returned 404 Not Found.")
+            ReelFrenLog.d("Client.detail", "Step 1: HTML FAILED - Site returned 404 Not Found.")
         }
 
-        ReelFrenLog.d("Client.detail", "Step 3: Search Fallback - HTML detail failed. Attempting search fetch for id=$id")
+        ReelFrenLog.d("Client.detail", "Step 2: Search Fallback - HTML detail failed. Attempting search fetch for id=$id")
         val searchResults = search(slug, id)
         val match = searchResults.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: searchResults.firstOrNull()
 
         if (match != null) {
-            ReelFrenLog.d("Client.detail", "Step 3: Search Fallback SUCCESS - Match Found: '${match.title}', Episodes: ${match.episodes}")
+            ReelFrenLog.d("Client.detail", "Step 2: Search Fallback SUCCESS - Match Found: '${match.title}', Episodes: ${match.episodes}")
             val epCount = if (match.episodes > 0) match.episodes else 80
             val videos = (1..epCount).map { epNum ->
                 VideoEntry(episode = epNum, duration = 0, vid = "ep_$epNum", available = true)
             }
 
-            parsed = DetailInfo(
+            return DetailInfo(
                 id = match.id,
                 provider = match.provider.ifEmpty { slug },
                 title = match.title,
@@ -731,40 +719,9 @@ object ReelFrenClient {
                 videos = videos
             )
         } else {
-            ReelFrenLog.d("Client.detail", "Step 3: Search Fallback FAILED - No Matches Found.")
-        }
-        return parsed
-    }
-
-    suspend fun playback(slug: String, id: String, ep: Int, serverId: Int): PlaybackInfo? {
-        ReelFrenLog.d("Client.playback", "Step 1: API - Attempting API playback for slug=$slug, ep=$ep, server=$serverId")
-        val url = videoUrl(slug, id, ep, serverId)
-        val res = getDetailed(url, isApiCall = true)
-
-        val preview = if (res.text.length <= 140) res.text else "${res.text.take(140)}..."
-        ReelFrenLog.d("Client.playback", "API Playback Response - server=$serverId code=${res.code} size=${res.text.length} err=${res.errorMsg} body=$preview")
-
-        if (res.code == 200 && res.text.isNotEmpty()) {
-            val info = ReelFrenParse.playback(res.text, serverId)
-            if (info != null && info.qualities.isNotEmpty()) {
-                ReelFrenLog.d("Client.playback", "Step 1: API SUCCESS - server=$serverId parsedQualities=${info.qualities.size}")
-                return info
-            }
+            ReelFrenLog.d("Client.detail", "Step 2: Search Fallback FAILED - No Matches Found.")
         }
 
-        ReelFrenLog.d("Client.playback", "Step 2: HTML Fallback - API playback failed/empty. Attempting HTML fetch for ep=$ep")
-        val htmlUrl = ReelFrenUrl.episode(slug, id, ep)
-        val htmlRes = getDetailed(htmlUrl, isApiCall = false)
-
-        if (htmlRes.code == 200 && htmlRes.text.isNotEmpty()) {
-            val info = ReelFrenParse.playbackHtml(htmlRes.text, serverId, ep)
-            if (info != null && info.qualities.isNotEmpty()) {
-                ReelFrenLog.d("Client.playback", "Step 2: HTML Fallback SUCCESS - server=$serverId parsedQualities=${info.qualities.size}")
-                return info
-            }
-        }
-
-        ReelFrenLog.d("Client.playback", "Step 2: HTML Fallback FAILED - No video found in HTML for ep=$ep.")
         return null
     }
 
