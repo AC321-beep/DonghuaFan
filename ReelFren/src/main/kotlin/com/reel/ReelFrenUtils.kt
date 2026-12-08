@@ -70,7 +70,7 @@ object ReelFrenLog {
 // ----------------------------------------------------------------------
 object ReelFrenConfig {
     const val REEL_SITE = "https://reelfren.net"
-    const val DEFAULT_API_BASE = "https://reelfren.net"
+    const val DEFAULT_API_BASE = "https://api.reelfren.net"
 
     val DEFAULT_ENABLED_SLUGS = setOf(
         "dramabox", "reelshort", "cubetv", "happyshort", "shorten",
@@ -162,11 +162,6 @@ object ReelFrenStore {
     fun apiBase(): String {
         val raw = storePrefs?.getString("api_base", ReelFrenConfig.DEFAULT_API_BASE).orEmpty()
         val clean = raw.trim().trimEnd('/')
-        if (clean.equals("https://api.reelfren.net", ignoreCase = true) ||
-            clean.equals("http://api.reelfren.net", ignoreCase = true)
-        ) {
-            return ReelFrenConfig.DEFAULT_API_BASE
-        }
         return if (clean.startsWith("https://") || clean.startsWith("http://")) clean else ReelFrenConfig.DEFAULT_API_BASE
     }
 
@@ -330,10 +325,10 @@ object ReelFrenClient {
     private fun query(v: String) = URLEncoder.encode(v, "UTF-8")
 
     fun exploreUrl(slug: String): String =
-        "${apiBase()}/api/explore?provider=${query(slug)}&lang=en&cv=$EXPLORE_CACHE_VERSION"
+        "${ReelFrenConfig.REEL_SITE}/api/explore?provider=${query(slug)}&lang=en&cv=$EXPLORE_CACHE_VERSION"
 
     /**
-     * Dynamically resolves the provider's best tab from /api/explore.
+     * Dynamically resolves the provider's best tab from /api/explore on reelfren.net.
      * Priority: All -> New -> Browse -> selectedCategory -> "" (omit category param)
      */
     private suspend fun resolveCategory(slug: String): String {
@@ -384,6 +379,7 @@ object ReelFrenClient {
             p += "lang=en"
             p += "offset=0"
             if (!omitCvParam) p += "cv=$FEED_CACHE_VERSION"
+            if (isGlobal) p += "fast=1"
         } else {
             p += "offset=$offset"
             p += "lang=en"
@@ -397,7 +393,7 @@ object ReelFrenClient {
             p += "feed=latest"
         }
 
-        return "${apiBase()}/api/home?${p.joinToString("&")}"
+        return "${ReelFrenConfig.REEL_SITE}/api/home?${p.joinToString("&")}"
     }
 
     fun homeHtmlUrl(slug: String, page: Int = 1, category: String = ""): String {
@@ -409,7 +405,7 @@ object ReelFrenClient {
         return "${ReelFrenConfig.REEL_SITE}/explore?${p.joinToString("&")}"
     }
 
-    fun detailUrl(slug: String, id: String) = "${apiBase()}/api/detail?provider=${query(slug)}&id=${query(id)}"
+    fun detailUrl(slug: String, id: String) = "${apiBase()}/api/detail?provider=${query(slug)}&id=${query(id)}&lang=en"
 
     fun detailHtmlUrl(slug: String, id: String) = "${ReelFrenConfig.REEL_SITE}/drama/${query(slug)}/${query(id)}?lang=en"
 
@@ -447,7 +443,7 @@ object ReelFrenClient {
         map["sec-fetch-mode"] = "cors"
         map["sec-fetch-site"] = if (targetHost == siteHost) "same-origin" else "same-site"
 
-        val cookie = ReelFrenStore.cookie(targetHost)
+        val cookie = ReelFrenStore.cookie(targetHost).ifBlank { ReelFrenStore.cookie(siteHost) }
         if (cookie.isNotBlank()) map["Cookie"] = cookie
 
         return map
@@ -464,7 +460,7 @@ object ReelFrenClient {
         map["Pragma"] = "no-cache"
         map["Referer"] = "${ReelFrenConfig.REEL_SITE}/"
 
-        val cookie = ReelFrenStore.cookie(targetHost)
+        val cookie = ReelFrenStore.cookie(targetHost).ifBlank { ReelFrenStore.cookie(siteHost) }
         if (cookie.isNotBlank()) map["Cookie"] = cookie
 
         return map
@@ -531,7 +527,7 @@ object ReelFrenClient {
 
     suspend fun getDetailed(url: String, isApiCall: Boolean = true): FetchResult {
         val targetHost = runCatching { URI(url).host }.getOrNull()?.lowercase(Locale.ROOT) ?: ""
-        val isReelFrenHost = targetHost == apiHost || targetHost.contains("reelfren.net")
+        val isReelFrenHost = targetHost == apiHost || targetHost == siteHost || targetHost.contains("reelfren.net")
 
         if (!isReelFrenHost) {
             val reqHeaders = if (isApiCall) apiHeaders(url) else htmlHeaders(url)
@@ -545,6 +541,12 @@ object ReelFrenClient {
 
         if (isApiCall && result.code in 502..504) return result
 
+        // Fast-fail on explicit client/auth/not-found errors without triggering a 71s CF solve
+        val isChallenge = ReelFrenCloudflare.isChallengeResponse(result.text)
+        if (!isChallenge && result.code in listOf(400, 401, 403, 404, 405)) {
+            return FetchResult(result.code, result.text, result.errorMsg.ifBlank { "HTTP ${result.code}" })
+        }
+
         if (isApiCall && isVersionError(result.text) && url.contains("cv=")) {
             omitCvParam = true
             val newUrl = url
@@ -555,15 +557,24 @@ object ReelFrenClient {
             if (result.code in 502..504) return result
         }
 
-        if (result.text.isNotEmpty() && !ReelFrenCloudflare.isChallengeResponse(result.text)) return result
+        if (!isChallenge && (result.text.isNotEmpty() || result.code in 200..299)) return result
+
+        // Do not trigger a CF solve if an empty non-challenge response arrived while clearance already exists
+        val existingCookie = ReelFrenStore.cookie(targetHost).ifBlank { ReelFrenStore.cookie(siteHost) }
+        if (!isChallenge && existingCookie.isNotBlank() && result.code > 0) {
+            return FetchResult(result.code, result.text, "Empty response with existing clearance")
+        }
 
         apiMutex.withLock {
             result = executeWithRetry(url, isApiCall)
 
             if (isApiCall && result.code in 502..504) return result
-            if (result.text.isNotEmpty() && !ReelFrenCloudflare.isChallengeResponse(result.text)) return result
+            val stillChallenge = ReelFrenCloudflare.isChallengeResponse(result.text)
+            if (!stillChallenge && (result.text.isNotEmpty() || result.code in listOf(400, 401, 403, 404, 405))) {
+                return result
+            }
 
-            val poisonedCookie = ReelFrenStore.cookie(targetHost)
+            val poisonedCookie = ReelFrenStore.cookie(targetHost).ifBlank { ReelFrenStore.cookie(siteHost) }
             if (!ReelFrenCloudflare.solve(ReelFrenConfig.REEL_SITE, invalidatedCookie = poisonedCookie)) {
                 return FetchResult(0, "", "Cloudflare Solve Failed")
             }
@@ -609,8 +620,6 @@ object ReelFrenClient {
 
         var (apiItems, freshApiItems) = fetchApiPage(useLatestFeed)
 
-        // If a category-less provider (e.g. joyreels) returns empty or stale with feed=latest,
-        // fall back to omitting feed=latest and remember that preference.
         if (freshApiItems.isEmpty() && useLatestFeed) {
             ReelFrenLog.d("Client.home", "Step 1b: API feed=latest empty/dup - retrying without feed param for slug=$slug page=$page")
             val retryResult = fetchApiPage(false)
@@ -629,8 +638,6 @@ object ReelFrenClient {
             return freshApiItems
         }
 
-        // If the API returns 0 items, OR if all items were duplicates (meaning freshApiItems is empty),
-        // execute the HTML fallback to scrape the actual website catalog.
         val htmlEndpoint = homeHtmlUrl(slug, page, effectiveCategory)
         ReelFrenLog.d("Client.home", "Step 2: HTML Fallback - API empty or duplicate. Attempting slug=$slug page=$page url=$htmlEndpoint")
 
@@ -641,8 +648,6 @@ object ReelFrenClient {
         }
 
         val htmlItems = ReelFrenParse.homeHtml(htmlStr, slug)
-
-        // Deduplicate HTML items so the provider safely stops when the catalog truly ends.
         val freshHtmlItems = htmlItems.distinctBy { it.id }.filter { !seenSet.contains(it.id) }
         seenSet.addAll(freshHtmlItems.map { it.id })
 
