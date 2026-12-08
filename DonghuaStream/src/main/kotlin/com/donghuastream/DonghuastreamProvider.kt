@@ -6,6 +6,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
@@ -14,6 +16,7 @@ import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import org.jsoup.select.Elements
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 open class DonghuastreamProvider : MainAPI() {
@@ -50,12 +53,34 @@ open class DonghuastreamProvider : MainAPI() {
     private data class ParsedCard(
         val response: SearchResponse,
         val postId: String?,
-        val isSeriesUrl: Boolean
+        val isSeriesUrl: Boolean,
+        val rawEpisodeTitle: String
     )
+
+    private data class CachedLatestEpisode(
+        val url: String,
+        val rawTitle: String,
+        val posterUrl: String?,
+        val postId: String?,
+        val seriesTitleKey: String
+    )
+
+    // Layer 1 + Option B in-memory latest-episode cache
+    private val latestEpByPostId = ConcurrentHashMap<String, CachedLatestEpisode>()
+    private val latestEpBySeriesUrl = ConcurrentHashMap<String, CachedLatestEpisode>()
+    private val latestEpByTitleKey = ConcurrentHashMap<String, CachedLatestEpisode>()
+    private val homeSyncMutex = Mutex()
+    @Volatile
+    private var lastHomeSyncMs = 0L
+    private val homeSyncTtlMs = 5 * 60 * 1000L
 
     private fun normalizeUrl(rawUrl: String): String {
         val fixed = httpsify(fixUrl(rawUrl)).trim().substringBefore('#')
         return if (fixed.contains('?')) fixed else fixed.trimEnd('/') + "/"
+    }
+
+    private fun isSeriesUrl(url: String): Boolean {
+        return url.contains("/anime/") && !url.endsWith("/anime/") && !url.contains("?")
     }
 
     private fun normalizeTitleKey(name: String): String {
@@ -63,6 +88,70 @@ open class DonghuastreamProvider : MainAPI() {
             .replace(epJunkRegex, "")
             .replace(nonAlphaNumericRegex, "")
             .lowercase()
+    }
+
+    private fun cacheHomeDocument(homeDoc: Document) {
+        val latestContainer = homeDoc.selectFirst("div.bixbox:has(.releases.latesthome)")
+            ?: homeDoc.select(".bixbox").find {
+                val headerTitle = it.selectFirst("h2, h3, .moxhead, .sec-title")?.text() ?: ""
+                headerTitle.contains("Latest", ignoreCase = true) || headerTitle.contains("Recent", ignoreCase = true)
+            }
+        val hotContainer = homeDoc.selectFirst("div.bixbox:has(.releases.hothome)")
+
+        val articles = buildList {
+            latestContainer?.select("article")?.let { addAll(it) }
+            hotContainer?.select("article")?.let { addAll(it) }
+        }
+
+        val seenPostIds = HashSet<String>()
+        val seenTitleKeys = HashSet<String>()
+
+        for (article in articles) {
+            val card = article.toParsedCard() ?: continue
+            if (card.isSeriesUrl) continue
+
+            val titleKey = normalizeTitleKey(card.response.name)
+            val cached = CachedLatestEpisode(
+                url = card.response.url,
+                rawTitle = card.rawEpisodeTitle,
+                posterUrl = card.response.posterUrl,
+                postId = card.postId,
+                seriesTitleKey = titleKey
+            )
+
+            if (card.postId != null && seenPostIds.add(card.postId)) {
+                latestEpByPostId[card.postId] = cached
+            }
+            if (titleKey.isNotBlank() && seenTitleKeys.add(titleKey)) {
+                latestEpByTitleKey[titleKey] = cached
+            }
+        }
+
+        lastHomeSyncMs = System.currentTimeMillis()
+    }
+
+    private suspend fun ensureFreshHomeCache() {
+        val now = System.currentTimeMillis()
+        if (now - lastHomeSyncMs < homeSyncTtlMs && latestEpByPostId.isNotEmpty()) return
+
+        homeSyncMutex.withLock {
+            if (System.currentTimeMillis() - lastHomeSyncMs < homeSyncTtlMs && latestEpByPostId.isNotEmpty()) {
+                return
+            }
+            val homeDoc = withTimeoutOrNull(8_000L) {
+                try {
+                    val headers = defaultHeaders + mapOf("Cache-Control" to "no-cache", "Pragma" to "no-cache")
+                    app.get("$mainUrl/", headers = headers, cacheTime = 0).document
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            if (homeDoc != null) {
+                cacheHomeDocument(homeDoc)
+            }
+        }
     }
 
     override val mainPage = mainPageOf(
@@ -111,6 +200,11 @@ open class DonghuastreamProvider : MainAPI() {
                 val homeDoc = homeDocDeferred.await()
                 val dirDoc = dirDocDeferred.await()
 
+                // Layer 1: record standalone latest episodes from homepage before swapping to /anime/ URLs
+                if (homeDoc != null) {
+                    cacheHomeDocument(homeDoc)
+                }
+
                 val latestContainer = homeDoc?.selectFirst("div.bixbox:has(.releases.latesthome)")
                     ?: homeDoc?.select(".bixbox")?.find {
                         val headerTitle = it.selectFirst("h2, h3, .moxhead, .sec-title")?.text() ?: ""
@@ -123,12 +217,27 @@ open class DonghuastreamProvider : MainAPI() {
                 val dirByPostId = dirCards.filter { it.isSeriesUrl && it.postId != null }.associateBy { it.postId!! }
                 val dirByTitle = dirCards.filter { it.isSeriesUrl }.associateBy { normalizeTitleKey(it.response.name) }
 
-                // Preserve homepage Latest Release order while mapping episode URLs onto canonical /anime/ URLs
+                // Keep homepage Latest Release order while mapping episode URLs onto canonical /anime/ URLs
                 val resolvedHome = homeCards.map { card ->
-                    if (card.isSeriesUrl) card
-                    else card.postId?.let { dirByPostId[it] }
-                        ?: dirByTitle[normalizeTitleKey(card.response.name)]
-                        ?: card
+                    if (card.isSeriesUrl) {
+                        card
+                    } else {
+                        val matchedSeries = card.postId?.let { dirByPostId[it] }
+                            ?: dirByTitle[normalizeTitleKey(card.response.name)]
+
+                        if (matchedSeries != null) {
+                            latestEpBySeriesUrl[matchedSeries.response.url] = CachedLatestEpisode(
+                                url = card.response.url,
+                                rawTitle = card.rawEpisodeTitle,
+                                posterUrl = card.response.posterUrl,
+                                postId = card.postId,
+                                seriesTitleKey = normalizeTitleKey(card.response.name)
+                            )
+                            matchedSeries
+                        } else {
+                            card
+                        }
+                    }
                 }
 
                 (resolvedHome + dirCards)
@@ -150,25 +259,30 @@ open class DonghuastreamProvider : MainAPI() {
     private fun Element.toParsedCard(): ParsedCard? {
         val aTag = this.selectFirst("div.bsx > a, a[href]") ?: return null
 
-        val title = this.selectFirst(".tt")?.ownText()?.trim()?.takeIf { it.isNotBlank() }
+        val seriesTitle = this.selectFirst(".tt")?.ownText()?.trim()?.takeIf { it.isNotBlank() }
             ?: aTag.attr("title").trim().takeIf { it.isNotBlank() }
             ?: this.selectFirst(".tt h2, h2, h3, h4")?.text()?.trim()?.takeIf { it.isNotBlank() }
             ?: aTag.text().trim().takeIf { it.isNotBlank() }
             ?: return null
+
+        val rawEpisodeTitle = aTag.attr("title").trim().takeIf { it.isNotBlank() }
+            ?: this.selectFirst(".tt h2, h2, h3, h4")?.text()?.trim()?.takeIf { it.isNotBlank() }
+            ?: seriesTitle
 
         val rawHref = fixUrlNull(aTag.attr("href")) ?: return null
         val href = normalizeUrl(rawHref)
         val posterUrl = fixUrlNull(this.getImageAttr())
         val postId = aTag.attr("rel").trim().takeIf { it.isNotEmpty() && it.all(Char::isDigit) }
 
-        val response = newMovieSearchResponse(title, href, TvType.Anime) {
+        val response = newMovieSearchResponse(seriesTitle, href, TvType.Anime) {
             this.posterUrl = posterUrl
         }
 
         return ParsedCard(
             response = response,
             postId = postId,
-            isSeriesUrl = href.contains("/anime/") && !href.endsWith("/anime/")
+            isSeriesUrl = isSeriesUrl(href),
+            rawEpisodeTitle = rawEpisodeTitle
         )
     }
 
@@ -218,6 +332,15 @@ open class DonghuastreamProvider : MainAPI() {
         ) != null
     }
 
+    private fun extractSeriesPostId(document: Document): String? {
+        return listOfNotNull(
+            document.selectFirst(".bookmark[data-id]")?.attr("data-id"),
+            document.selectFirst("input#comment_post_ID")?.attr("value"),
+            document.selectFirst("article[id^=post-]")?.id()?.removePrefix("post-")
+        ).map { it.trim() }
+            .firstOrNull { it.isNotEmpty() && it.all(Char::isDigit) }
+    }
+
     private fun extractSeriesUrl(document: Document, currentUrl: String): String? {
         val rootUrl = normalizeUrl(mainUrl)
         val candidates = buildList {
@@ -232,12 +355,7 @@ open class DonghuastreamProvider : MainAPI() {
             val h = el.attr("href").trim()
             if (h.isBlank()) return@firstNotNullOfOrNull null
             val norm = normalizeUrl(h)
-            if (norm != currentUrl &&
-                norm.startsWith(rootUrl) &&
-                norm.contains("/anime/") &&
-                !norm.endsWith("/anime/") &&
-                !norm.contains("?")
-            ) norm else null
+            if (norm != currentUrl && norm.startsWith(rootUrl) && isSeriesUrl(norm)) norm else null
         }
         if (canonicalAnime != null) return canonicalAnime
 
@@ -256,41 +374,115 @@ open class DonghuastreamProvider : MainAPI() {
         }
     }
 
-    override suspend fun load(url: String): LoadResponse {
-        return loadInternal(normalizeUrl(url), allowRedirect = true)
+    private fun findCachedLatestEpisode(
+        seriesPostId: String?,
+        canonicalUrl: String,
+        title: String
+    ): Episode? {
+        val cached = seriesPostId?.let { latestEpByPostId[it] }
+            ?: latestEpBySeriesUrl[canonicalUrl]
+            ?: normalizeTitleKey(title).takeIf { it.isNotBlank() }?.let { key ->
+                latestEpByTitleKey[key]?.takeIf { candidate ->
+                    seriesPostId == null || candidate.postId == null || candidate.postId == seriesPostId
+                }
+            }
+            ?: return null
+
+        return buildEpisode(
+            href = cached.url,
+            rawTitle = cached.rawTitle,
+            posterUrl = cached.posterUrl ?: "",
+            extractedDate = null
+        )
     }
 
-    private suspend fun loadInternal(url: String, allowRedirect: Boolean): LoadResponse {
-        val document = app.get(url, headers = defaultHeaders, cacheTime = 0).document
+    private fun mergeEpisodes(primary: List<Episode>, extras: List<Episode>): List<Episode> {
+        if (extras.isEmpty()) return primary
+
+        val merged = primary.toMutableList()
+        val seenUrls = primary.mapTo(HashSet()) { normalizeUrl(it.data) }
+        val seenNumbers = primary.mapNotNullTo(HashSet()) { it.episode }
+
+        val missing = mutableListOf<Episode>()
+        for (ep in extras) {
+            val normUrl = normalizeUrl(ep.data)
+            if (normUrl in seenUrls) continue
+            if (ep.episode != null && ep.episode in seenNumbers) continue
+            seenUrls.add(normUrl)
+            ep.episode?.let { seenNumbers.add(it) }
+            missing.add(ep)
+        }
+
+        if (missing.isNotEmpty()) {
+            missing.sortBy { it.episode ?: Int.MAX_VALUE }
+            merged.addAll(missing)
+        }
+        return merged
+    }
+
+    override suspend fun load(url: String): LoadResponse {
+        return loadInternal(normalizeUrl(url), allowRedirect = true, extraEpisodes = emptyList())
+    }
+
+    private suspend fun loadInternal(
+        url: String,
+        allowRedirect: Boolean,
+        extraEpisodes: List<Episode>
+    ): LoadResponse {
+        // Option B: on series loads, lazily refresh the homepage cache in parallel if stale/empty
+        val document = coroutineScope {
+            val docDeferred = async {
+                app.get(url, headers = defaultHeaders, cacheTime = 0).document
+            }
+            val syncDeferred = if (!allowRedirect || isSeriesUrl(url)) {
+                async { ensureFreshHomeCache() }
+            } else {
+                null
+            }
+
+            val doc = docDeferred.await()
+            syncDeferred?.await()
+            doc
+        }
 
         if (isEpisodePage(document)) {
+            // Layer 2: preserve the standalone episode + sidebar list before redirecting to /anime/
+            val epRawTitle = document.selectFirst("h1.entry-title")?.text()?.trim() ?: ""
+            val epPoster = document.selectFirst(".tb img, .single-info .thumb img")?.getImageAttr()?.let(::fixUrlNull)
+                ?: document.selectFirst("meta[property=og:image]")?.attr("content")?.trim()
+                ?: ""
+            val epDate = document.selectFirst(".lm .year .updated, .updated, time[itemprop=datePublished]")?.text()?.trim()
+
+            val currentEpisode = buildEpisode(
+                href = url,
+                rawTitle = epRawTitle,
+                posterUrl = epPoster,
+                extractedDate = epDate
+            )
+            val sidebarEpisodes = parseEpisodes(getEpisodesElements(document))
+            val combinedExtras = mergeEpisodes(sidebarEpisodes, listOf(currentEpisode) + extraEpisodes)
+
             if (allowRedirect) {
                 val seriesUrl = extractSeriesUrl(document, url)
                 if (!seriesUrl.isNullOrBlank() && seriesUrl != url) {
-                    return loadInternal(seriesUrl, allowRedirect = false)
+                    return loadInternal(seriesUrl, allowRedirect = false, extraEpisodes = combinedExtras)
                 }
             }
 
             // Fallback only if a standalone episode/movie has no /anime/ parent page
             val title = document.selectFirst(".single-info .infox h2[itemprop=partOfSeries]")?.text()?.trim()?.takeIf { it.isNotBlank() }
-                ?: document.selectFirst("h1.entry-title")?.text()?.trim()?.replace(titleCleanRegex, "")?.trim()
-                ?: ""
-            val poster = document.selectFirst(".single-info .thumb img")?.getImageAttr()?.let(::fixUrlNull)
-                ?: document.selectFirst("meta[property=og:image]")?.attr("content")?.trim()
-                ?: ""
+                ?: epRawTitle.replace(titleCleanRegex, "").trim()
             val description = document.selectFirst(".single-info .desc")?.text()?.trim()
-            val epElements = getEpisodesElements(document)
 
-            if (epElements.isNotEmpty()) {
-                val episodes = parseEpisodes(epElements)
-                return newTvSeriesLoadResponse(title, url, TvType.Anime, episodes) {
-                    this.posterUrl = poster
+            if (combinedExtras.size > 1 || sidebarEpisodes.isNotEmpty()) {
+                return newTvSeriesLoadResponse(title, url, TvType.Anime, combinedExtras) {
+                    this.posterUrl = epPoster
                     this.plot = description
                 }
             }
 
             return newMovieLoadResponse(title, url, TvType.AnimeMovie, url) {
-                this.posterUrl = poster
+                this.posterUrl = epPoster
                 this.plot = description
             }
         }
@@ -300,7 +492,7 @@ open class DonghuastreamProvider : MainAPI() {
             ?.attr("href")
             ?.takeIf { it.isNotBlank() }
             ?.let(::normalizeUrl)
-            ?.takeIf { it.startsWith(rootUrl) && it.contains("/anime/") && !it.endsWith("/anime/") }
+            ?.takeIf { it.startsWith(rootUrl) && isSeriesUrl(it) }
             ?: url
 
         val title = document.selectFirst("h1.entry-title")?.text()?.trim() ?: ""
@@ -313,19 +505,78 @@ open class DonghuastreamProvider : MainAPI() {
         val type = document.selectFirst(".spe")?.text() ?: ""
         val isMovieType = type.contains("Movie", ignoreCase = true)
 
-        val epElements = getEpisodesElements(document)
+        val seriesPostId = extractSeriesPostId(document)
+        val seriesEpisodes = parseEpisodes(getEpisodesElements(document))
 
-        return if (!isMovieType || epElements.size > 1) {
-            val episodes = parseEpisodes(epElements)
+        // Merge Layer 1 / Option B cached homepage episode + Layer 2 redirect extras
+        val allExtras = buildList {
+            addAll(extraEpisodes)
+            findCachedLatestEpisode(seriesPostId, canonicalUrl, title)?.let { add(it) }
+        }
+        val episodes = mergeEpisodes(seriesEpisodes, allExtras)
+
+        return if (!isMovieType || episodes.size > 1) {
             newTvSeriesLoadResponse(title, canonicalUrl, TvType.Anime, episodes) {
                 this.posterUrl = poster
                 this.plot = description
             }
         } else {
-            val href = epElements.firstOrNull()?.selectFirst("a[href]")?.attr("href") ?: canonicalUrl
-            newMovieLoadResponse(title, canonicalUrl, TvType.AnimeMovie, normalizeUrl(href)) {
+            val href = episodes.firstOrNull()?.data ?: canonicalUrl
+            newMovieLoadResponse(title, canonicalUrl, TvType.AnimeMovie, href) {
                 this.posterUrl = poster
                 this.plot = description
+            }
+        }
+    }
+
+    private fun buildEpisode(
+        href: String,
+        rawTitle: String,
+        posterUrl: String,
+        extractedDate: String?
+    ): Episode {
+        val isFullMovie = rawTitle.contains("Full Movie", ignoreCase = true) ||
+            rawTitle.contains("Eps Full", ignoreCase = true) ||
+            fullMovieRegex.containsMatchIn(rawTitle)
+
+        val trueEpMatch = primaryEpRegex.find(rawTitle) ?: secondaryEpRegex.find(rawTitle)
+        val matchStr = trueEpMatch?.groupValues?.get(1)?.trim()
+
+        var episodeNum: Int? = null
+        val epName: String
+
+        if (isFullMovie && matchStr == null) {
+            episodeNum = 0
+            epName = "Full Movie"
+        } else if (matchStr != null) {
+            episodeNum = digitsRegex.find(matchStr)?.value?.toIntOrNull()
+            epName = "Episode $matchStr"
+        } else {
+            val rangeMatch = rangeRegex.find(rawTitle)
+            if (rangeMatch != null) {
+                val rawRange = rangeMatch.groupValues[1]
+                episodeNum = digitsRegex.find(rawRange)?.value?.toIntOrNull()
+                epName = "Episode $rawRange"
+            } else {
+                val cleanedTitle = rawTitle.replace(qualityRegex, "")
+                val numbers = digitsRegex.findAll(cleanedTitle).map { it.value }.toList()
+
+                episodeNum = numbers.lastOrNull { num ->
+                    !(num.length == 4 && num.startsWith("20"))
+                }?.toIntOrNull()
+
+                epName = if (episodeNum != null) "Episode $episodeNum" else "Episode"
+            }
+        }
+
+        return newEpisode(normalizeUrl(href)) {
+            this.name = epName
+            this.episode = episodeNum
+            this.posterUrl = posterUrl
+
+            if (!extractedDate.isNullOrBlank()) {
+                this.addDate(extractedDate, format = "MMMM d, yyyy")
+                this.description = extractedDate
             }
         }
     }
@@ -334,46 +585,11 @@ open class DonghuastreamProvider : MainAPI() {
         return epElements.mapNotNull { info ->
             val aTag = info.selectFirst("a[href]") ?: info.takeIf { it.tagName() == "a" && it.hasAttr("href") }
             val href1 = aTag?.attr("href") ?: return@mapNotNull null
-            val href = normalizeUrl(href1)
 
             val rawTitle = info.selectFirst(".epl-title, .ep-title, .playinfo h4, .title, h2, h3, h4")?.text()?.trim()?.takeIf { it.isNotBlank() }
                 ?: aTag.attr("title").trim().takeIf { it.isNotBlank() }
                 ?: aTag.text().trim().takeIf { it.isNotBlank() }
                 ?: info.text().trim()
-
-            val isFullMovie = rawTitle.contains("Full Movie", ignoreCase = true) ||
-                rawTitle.contains("Eps Full", ignoreCase = true) ||
-                fullMovieRegex.containsMatchIn(rawTitle)
-
-            val trueEpMatch = primaryEpRegex.find(rawTitle) ?: secondaryEpRegex.find(rawTitle)
-            val matchStr = trueEpMatch?.groupValues?.get(1)?.trim()
-
-            var episodeNum: Int? = null
-            val epName: String
-
-            if (isFullMovie && matchStr == null) {
-                episodeNum = 0
-                epName = "Full Movie"
-            } else if (matchStr != null) {
-                episodeNum = digitsRegex.find(matchStr)?.value?.toIntOrNull()
-                epName = "Episode $matchStr"
-            } else {
-                val rangeMatch = rangeRegex.find(rawTitle)
-                if (rangeMatch != null) {
-                    val rawRange = rangeMatch.groupValues[1]
-                    episodeNum = digitsRegex.find(rawRange)?.value?.toIntOrNull()
-                    epName = "Episode $rawRange"
-                } else {
-                    val cleanedTitle = rawTitle.replace(qualityRegex, "")
-                    val numbers = digitsRegex.findAll(cleanedTitle).map { it.value }.toList()
-
-                    episodeNum = numbers.lastOrNull { num ->
-                        !(num.length == 4 && num.startsWith("20"))
-                    }?.toIntOrNull()
-
-                    epName = if (episodeNum != null) "Episode $episodeNum" else "Episode"
-                }
-            }
 
             val posterr = info.selectFirst("img")?.getImageAttr()?.let { fixUrlNull(it) } ?: ""
 
@@ -385,16 +601,12 @@ open class DonghuastreamProvider : MainAPI() {
                 ?: dateRegex.find(fullText)?.value?.trim()
                 ?: relativeDateRegex.find(fullText)?.value?.trim()
 
-            newEpisode(href) {
-                this.name = epName
-                this.episode = episodeNum
-                this.posterUrl = posterr
-
-                if (!extractedDate.isNullOrBlank()) {
-                    this.addDate(extractedDate, format = "MMMM d, yyyy")
-                    this.description = extractedDate
-                }
-            }
+            buildEpisode(
+                href = href1,
+                rawTitle = rawTitle,
+                posterUrl = posterr,
+                extractedDate = extractedDate
+            )
         }.reversed()
     }
 
