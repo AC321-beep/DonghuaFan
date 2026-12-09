@@ -274,16 +274,42 @@ object ReelFrenUrl {
 // NETWORK CLIENT
 // ----------------------------------------------------------------------
 class WebViewCookieJar : CookieJar {
-    private val cookieManager = CookieManager.getInstance()
+    private fun manager(): CookieManager? = runCatching { CookieManager.getInstance() }.getOrNull()
+
     override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+        val cm = manager() ?: return
         val urlString = url.toString()
-        for (cookie in cookies) cookieManager.setCookie(urlString, cookie.toString())
-        cookieManager.flush()
+        runCatching {
+            for (cookie in cookies) cm.setCookie(urlString, cookie.toString())
+            cm.flush()
+        }
     }
+
     override fun loadForRequest(url: HttpUrl): List<Cookie> {
-        val cookieStr = cookieManager.getCookie(url.toString())
-        if (cookieStr.isNullOrEmpty()) return emptyList()
-        return cookieStr.split(";").mapNotNull { Cookie.parse(url, it.trim()) }
+        val host = url.host.lowercase(Locale.ROOT)
+        if (host != "reelfren.net" && !host.endsWith(".reelfren.net")) return emptyList()
+
+        val merged = LinkedHashMap<String, Cookie>()
+
+        val cmStr = runCatching { manager()?.getCookie(url.toString()) }.getOrNull()
+        if (!cmStr.isNullOrBlank()) {
+            cmStr.split(";").forEach { raw ->
+                val parsed = Cookie.parse(url, raw.trim())
+                if (parsed != null) merged[parsed.name] = parsed
+            }
+        }
+
+        val stored = ReelFrenStore.cookie(host)
+        if (stored.isNotBlank()) {
+            stored.split(";").forEach { raw ->
+                val parsed = Cookie.parse(url, raw.trim())
+                if (parsed != null && !merged.containsKey(parsed.name)) {
+                    merged[parsed.name] = parsed
+                }
+            }
+        }
+
+        return merged.values.toList()
     }
 }
 
@@ -293,6 +319,42 @@ object ReelFrenClient {
     private const val FEED_CACHE_VERSION = "new-feeds-v9"
     private const val EXPLORE_CACHE_VERSION = "shell-data-v1"
 
+    private const val META_CACHE_TTL_MS = 30 * 60 * 1000L
+    private const val CV_OMIT_TTL_MS = 15 * 60 * 1000L
+    private const val MAX_SEEN_KEYS = 24
+    private const val MAX_SEEN_IDS_PER_KEY = 2000
+    private const val MAX_META_CACHE_ENTRIES = 128
+
+    private data class TimedEntry<T>(val value: T, val expiresAt: Long)
+
+    private class BoundedIdSet(private val maxSize: Int) {
+        private val set = LinkedHashSet<String>()
+        @Volatile var lastAccessMs: Long = System.currentTimeMillis()
+
+        @Synchronized
+        fun contains(id: String): Boolean {
+            lastAccessMs = System.currentTimeMillis()
+            return set.contains(id)
+        }
+
+        @Synchronized
+        fun addAll(ids: Collection<String>) {
+            lastAccessMs = System.currentTimeMillis()
+            for (id in ids) {
+                set.add(id)
+            }
+            while (set.size > maxSize) {
+                val it = set.iterator()
+                if (it.hasNext()) {
+                    it.next()
+                    it.remove()
+                } else {
+                    break
+                }
+            }
+        }
+    }
+
     private val siteHost by lazy {
         runCatching { URI(ReelFrenConfig.REEL_SITE).host }.getOrNull()?.lowercase(Locale.ROOT) ?: ""
     }
@@ -300,12 +362,12 @@ object ReelFrenClient {
         runCatching { URI(ReelFrenConfig.DEFAULT_API_BASE).host }.getOrNull()?.lowercase(Locale.ROOT) ?: ""
     }
     private val apiMutex = Mutex()
-    private val seenHomeIdsBySlug = ConcurrentHashMap<String, MutableSet<String>>()
-    private val resolvedCategoryBySlug = ConcurrentHashMap<String, String>()
-    private val latestFeedSupportedBySlug = ConcurrentHashMap<String, Boolean>()
+    private val seenHomeIdsBySlug = ConcurrentHashMap<String, BoundedIdSet>()
+    private val resolvedCategoryBySlug = ConcurrentHashMap<String, TimedEntry<String>>()
+    private val latestFeedSupportedBySlug = ConcurrentHashMap<String, TimedEntry<Boolean>>()
+    private val omitCvUntilByScope = ConcurrentHashMap<String, Long>()
 
     @Volatile private var currentApiVersion = "v21"
-    @Volatile private var omitCvParam = false
 
     private val chromeSpec = ConnectionSpec.Builder(ConnectionSpec.MODERN_TLS)
         .tlsVersions(TlsVersion.TLS_1_2, TlsVersion.TLS_1_3)
@@ -324,8 +386,66 @@ object ReelFrenClient {
     private fun apiBase() = ReelFrenStore.apiBase()
     private fun query(v: String) = URLEncoder.encode(v, "UTF-8")
 
-    fun exploreUrl(slug: String): String =
-        "${ReelFrenConfig.REEL_SITE}/api/explore?provider=${query(slug)}&lang=en&cv=$EXPLORE_CACHE_VERSION"
+    private fun isReelFrenDomain(host: String): Boolean =
+        host.isNotEmpty() && (host == siteHost || host == apiHost || host == "reelfren.net" || host.endsWith(".reelfren.net"))
+
+    private fun <T> getTimed(map: ConcurrentHashMap<String, TimedEntry<T>>, key: String): T? {
+        val entry = map[key] ?: return null
+        if (System.currentTimeMillis() >= entry.expiresAt) {
+            map.remove(key)
+            return null
+        }
+        return entry.value
+    }
+
+    private fun <T> putTimed(map: ConcurrentHashMap<String, TimedEntry<T>>, key: String, value: T) {
+        if (map.size >= MAX_META_CACHE_ENTRIES && !map.containsKey(key)) {
+            val now = System.currentTimeMillis()
+            val expiredKeys = map.entries.filter { it.value.expiresAt <= now }.map { it.key }
+            for (k in expiredKeys) map.remove(k)
+            if (map.size >= MAX_META_CACHE_ENTRIES) {
+                map.entries.minByOrNull { it.value.expiresAt }?.key?.let { map.remove(it) }
+            }
+        }
+        map[key] = TimedEntry(value, System.currentTimeMillis() + META_CACHE_TTL_MS)
+    }
+
+    private fun getOrCreateSeenSet(cacheKey: String, reset: Boolean): BoundedIdSet {
+        if (reset) {
+            seenHomeIdsBySlug.remove(cacheKey)
+        }
+        if (seenHomeIdsBySlug.size >= MAX_SEEN_KEYS && !seenHomeIdsBySlug.containsKey(cacheKey)) {
+            seenHomeIdsBySlug.entries.minByOrNull { it.value.lastAccessMs }?.key?.let {
+                seenHomeIdsBySlug.remove(it)
+            }
+        }
+        return seenHomeIdsBySlug.computeIfAbsent(cacheKey) { BoundedIdSet(MAX_SEEN_IDS_PER_KEY) }
+    }
+
+    private fun cvScopeForUrl(url: String): String = when {
+        url.contains("/api/home") -> "home"
+        url.contains("/api/video") -> "video"
+        url.contains("/api/explore") -> "explore"
+        else -> "default"
+    }
+
+    private fun shouldOmitCv(scope: String): Boolean {
+        val until = omitCvUntilByScope[scope] ?: return false
+        if (System.currentTimeMillis() >= until) {
+            omitCvUntilByScope.remove(scope)
+            return false
+        }
+        return true
+    }
+
+    private fun markOmitCv(scope: String) {
+        omitCvUntilByScope[scope] = System.currentTimeMillis() + CV_OMIT_TTL_MS
+    }
+
+    fun exploreUrl(slug: String): String {
+        val base = "${ReelFrenConfig.REEL_SITE}/api/explore?provider=${query(slug)}&lang=en"
+        return if (shouldOmitCv("explore")) base else "$base&cv=$EXPLORE_CACHE_VERSION"
+    }
 
     /**
      * Dynamically resolves the provider's best tab from /api/explore on reelfren.net.
@@ -333,7 +453,7 @@ object ReelFrenClient {
      */
     private suspend fun resolveCategory(slug: String): String {
         if (slug.isBlank() || slug == "all_dramas") return ""
-        resolvedCategoryBySlug[slug]?.let { return it }
+        getTimed(resolvedCategoryBySlug, slug)?.let { return it }
 
         val url = exploreUrl(slug)
         val body = get(url, isApiCall = true)
@@ -365,7 +485,7 @@ object ReelFrenClient {
             ?: selected
             ?: ""
 
-        resolvedCategoryBySlug[slug] = resolved
+        putTimed(resolvedCategoryBySlug, slug, resolved)
         ReelFrenLog.d("Client.explore", "slug=$slug -> category='${resolved.ifEmpty { "<none>" }}'")
         return resolved
     }
@@ -378,7 +498,7 @@ object ReelFrenClient {
         if (offset == 0) {
             p += "lang=en"
             p += "offset=0"
-            if (!omitCvParam) p += "cv=$FEED_CACHE_VERSION"
+            if (!shouldOmitCv("home")) p += "cv=$FEED_CACHE_VERSION"
             if (isGlobal) p += "fast=1"
         } else {
             p += "offset=$offset"
@@ -407,7 +527,10 @@ object ReelFrenClient {
 
     fun detailHtmlUrl(slug: String, id: String) = "${ReelFrenConfig.REEL_SITE}/drama/${query(slug)}/${query(id)}?lang=en"
 
-    fun videoUrl(slug: String, id: String, ep: Int, server: Int = 1) = "${apiBase()}/api/video?provider=${query(slug)}&id=${query(id)}&ep=$ep&lang=en&server=$server&cv=$currentApiVersion"
+    fun videoUrl(slug: String, id: String, ep: Int, server: Int = 1): String {
+        val base = "${apiBase()}/api/video?provider=${query(slug)}&id=${query(id)}&ep=$ep&lang=en&server=$server"
+        return if (shouldOmitCv("video")) base else "$base&cv=$currentApiVersion"
+    }
 
     fun searchUrl(slug: String, term: String): String {
         val p = mutableListOf<String>()
@@ -441,7 +564,11 @@ object ReelFrenClient {
         map["sec-fetch-mode"] = "cors"
         map["sec-fetch-site"] = if (targetHost == siteHost) "same-origin" else "same-site"
 
-        val cookie = ReelFrenStore.cookie(targetHost).ifBlank { ReelFrenStore.cookie(siteHost) }
+        val cookie = if (isReelFrenDomain(targetHost)) {
+            ReelFrenStore.cookie(targetHost).ifBlank { ReelFrenStore.cookie(siteHost) }
+        } else {
+            ReelFrenStore.cookie(targetHost)
+        }
         if (cookie.isNotBlank()) map["Cookie"] = cookie
 
         return map
@@ -458,7 +585,11 @@ object ReelFrenClient {
         map["Pragma"] = "no-cache"
         map["Referer"] = "${ReelFrenConfig.REEL_SITE}/"
 
-        val cookie = ReelFrenStore.cookie(targetHost).ifBlank { ReelFrenStore.cookie(siteHost) }
+        val cookie = if (isReelFrenDomain(targetHost)) {
+            ReelFrenStore.cookie(targetHost).ifBlank { ReelFrenStore.cookie(siteHost) }
+        } else {
+            ReelFrenStore.cookie(targetHost)
+        }
         if (cookie.isNotBlank()) map["Cookie"] = cookie
 
         return map
@@ -470,14 +601,16 @@ object ReelFrenClient {
 
         map["User-Agent"] = ReelFrenStore.userAgent(targetHost)
         map["Accept"] = "*/*"
-        map["Connection"] = "keep-alive"
 
-        if (targetHost.contains("aliyuncs.com") || targetHost.contains("tiktokcdn.com") || targetHost.contains("amazonaws.com") || targetHost.contains("melolo")) {
-            return map
+        // Only send ReelFren Origin/Referer/Cookie to ReelFren hosts (e.g. /api/proxy/*).
+        // External CDNs (b-cdn.net, OSS, TikTokCDN, etc.) expect no-referrer per site policy.
+        if (isReelFrenDomain(targetHost)) {
+            map["Origin"] = ReelFrenConfig.REEL_SITE
+            map["Referer"] = "${ReelFrenConfig.REEL_SITE}/"
+            val cookie = ReelFrenStore.cookie(targetHost).ifBlank { ReelFrenStore.cookie(siteHost) }
+            if (cookie.isNotBlank()) map["Cookie"] = cookie
         }
 
-        map["Origin"] = ReelFrenConfig.REEL_SITE
-        map["Referer"] = "${ReelFrenConfig.REEL_SITE}/"
         return map
     }
 
@@ -525,9 +658,8 @@ object ReelFrenClient {
 
     suspend fun getDetailed(url: String, isApiCall: Boolean = true): FetchResult {
         val targetHost = runCatching { URI(url).host }.getOrNull()?.lowercase(Locale.ROOT) ?: ""
-        val isReelFrenHost = targetHost == apiHost || targetHost == siteHost || targetHost.contains("reelfren.net")
 
-        if (!isReelFrenHost) {
+        if (!isReelFrenDomain(targetHost)) {
             val reqHeaders = if (isApiCall) apiHeaders(url) else htmlHeaders(url)
             return try {
                 val r = spoofedApp.get(url, headers = reqHeaders, timeout = 25L)
@@ -545,7 +677,7 @@ object ReelFrenClient {
         }
 
         if (isApiCall && isVersionError(result.text) && url.contains("cv=")) {
-            omitCvParam = true
+            markOmitCv(cvScopeForUrl(url))
             val newUrl = url
                 .replace(Regex("[?&]cv=[^&]+"), "")
                 .replace("?&", "?")
@@ -596,14 +728,11 @@ object ReelFrenClient {
     suspend fun home(slug: String, page: Int = 1, category: String = ""): List<HomeItem> {
         val effectiveCategory = category.ifEmpty { resolveCategory(slug) }
         val cacheKey = if (effectiveCategory.isNotEmpty()) "${slug}_${effectiveCategory}" else slug
-        if (page <= 1) {
-            seenHomeIdsBySlug.remove(cacheKey)
-        }
-        val seenSet = seenHomeIdsBySlug.computeIfAbsent(cacheKey) { ConcurrentHashMap.newKeySet() }
+        val seenSet = getOrCreateSeenSet(cacheKey, reset = page <= 1)
 
         val isScopedProvider = slug.isNotEmpty() && slug != "all_dramas"
         val canTryLatestFeed = isScopedProvider && effectiveCategory.isEmpty()
-        val useLatestFeed = canTryLatestFeed && (latestFeedSupportedBySlug[slug] ?: true)
+        val useLatestFeed = canTryLatestFeed && (getTimed(latestFeedSupportedBySlug, slug) ?: true)
 
         suspend fun fetchApiPage(latestFlag: Boolean): Pair<List<HomeItem>, List<HomeItem>> {
             val apiEndpoint = homeUrl(slug, effectiveCategory, page, latestFlag)
@@ -622,10 +751,10 @@ object ReelFrenClient {
             apiItems = retryResult.first
             freshApiItems = retryResult.second
             if (freshApiItems.isNotEmpty() || page <= 1) {
-                latestFeedSupportedBySlug[slug] = false
+                putTimed(latestFeedSupportedBySlug, slug, false)
             }
         } else if (freshApiItems.isNotEmpty() && useLatestFeed) {
-            latestFeedSupportedBySlug[slug] = true
+            putTimed(latestFeedSupportedBySlug, slug, true)
         }
 
         if (freshApiItems.isNotEmpty()) {
@@ -785,7 +914,6 @@ object ReelFrenParse {
     private val chipEpRegex = Regex("""(\d+)(?:<!-- -->)?\s*Episode""", RegexOption.IGNORE_CASE)
     private val nextJsEpCountRegex = Regex(""""episodes"\s*:\s*(\d+)""")
     private val totalEpCountRegex = Regex(""""totalEpisodes"\s*:\s*(\d+)""")
-    private val videoSrcRegex = Regex("""<video[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
 
     private fun clean(o: JSONObject, vararg keys: String): String {
         for (key in keys) {
@@ -973,21 +1101,34 @@ object ReelFrenParse {
         val nestedEps = totalEpCountRegex.find(htmlBody)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
         val maxRegexEps = maxOf(chipEps, nextJsEps, nestedEps, epNumbers.maxOrNull() ?: 0)
 
-        val candidates = mutableListOf<String>()
-        candidates += extractAllJsonObjectsForKey(htmlBody, "detail")
-        val unescaped = unescapeNextPayload(htmlBody)
-        if (unescaped != htmlBody) {
-            candidates += extractAllJsonObjectsForKey(unescaped, "detail")
+        fun findMatchingDetail(source: String): DetailInfo? {
+            for (rawJson in extractAllJsonObjectsForKey(source, "detail")) {
+                val obj = runCatching { JSONObject(rawJson) }.getOrNull() ?: continue
+                val parsed = buildDetailFromJson(obj, fallbackSlug, fallbackId)?.takeIf {
+                    it.title.isNotEmpty() && !it.title.equals("ReelFren", ignoreCase = true)
+                }
+                if (parsed != null && parsed.id.equals(fallbackId, ignoreCase = true)) {
+                    return parsed
+                }
+            }
+            return null
         }
 
-        val parsedCandidates = candidates.mapNotNull { rawJson ->
-            val obj = runCatching { JSONObject(rawJson) }.getOrNull() ?: return@mapNotNull null
-            buildDetailFromJson(obj, fallbackSlug, fallbackId)?.takeIf {
-                it.title.isNotEmpty() && !it.title.equals("ReelFren", ignoreCase = true)
+        // Check raw HTML first; only unescape targeted <script> slices around \"detail\":{ if needed.
+        var bestNextJs = findMatchingDetail(htmlBody)
+        if (bestNextJs == null) {
+            val escapedToken = """\"detail\":{"""
+            var searchFrom = 0
+            while (searchFrom < htmlBody.length) {
+                val idx = htmlBody.indexOf(escapedToken, searchFrom)
+                if (idx == -1) break
+                val sliceEnd = htmlBody.indexOf("</script>", idx).takeIf { it != -1 } ?: minOf(htmlBody.length, idx + 32_768)
+                val unescapedSlice = unescapeNextPayload(htmlBody.substring(idx, sliceEnd))
+                bestNextJs = findMatchingDetail(unescapedSlice)
+                if (bestNextJs != null) break
+                searchFrom = sliceEnd
             }
         }
-
-        val bestNextJs = parsedCandidates.firstOrNull { it.id.equals(fallbackId, ignoreCase = true) }
 
         if (bestNextJs != null) {
             val maxEp = maxOf(bestNextJs.episodes, maxRegexEps)
@@ -1049,11 +1190,11 @@ object ReelFrenParse {
 
     private fun extractItemsFromHtml(htmlBody: String, requestedSlug: String): List<HomeItem> {
         if (htmlBody.isBlank()) return emptyList()
-        val unescapedBody = unescapeNextPayload(htmlBody)
+        val bodyToScan = if (htmlBody.contains("""\"provider\"""")) unescapeNextPayload(htmlBody) else htmlBody
         val results = mutableListOf<HomeItem>()
         val seenIds = mutableSetOf<String>()
 
-        for (match in itemPatternRegex.findAll(unescapedBody)) {
+        for (match in itemPatternRegex.findAll(bodyToScan)) {
             val o = runCatching { JSONObject(match.value) }.getOrNull() ?: continue
             val id = clean(o, "id").ifEmpty { clean(o, "dramaId") }
             val title = clean(o, "title").ifEmpty { clean(o, "name") }
@@ -1410,7 +1551,7 @@ object ReelFrenSubtitles {
     }
 
     private suspend fun extractHlsSubs(m3u8Url: String): List<SubtitleFile> {
-        val manifest = try { app.get(m3u8Url, headers = ReelFrenClient.htmlHeaders(m3u8Url)).text } catch (ce: CancellationException) { throw ce } catch (_: Exception) { return emptyList() }
+        val manifest = try { app.get(m3u8Url, headers = ReelFrenClient.videoHeaders(m3u8Url)).text } catch (ce: CancellationException) { throw ce } catch (_: Exception) { return emptyList() }
         val result = mutableListOf<SubtitleFile>()
         for (m in mediaRegex.findAll(manifest)) {
             val line = m.groupValues.getOrNull(1).orEmpty()
@@ -1428,14 +1569,14 @@ object ReelFrenSubtitles {
     }
 
     private suspend fun resolveSubtitleM3u8ToDirectFile(subM3u8Url: String): String? {
-        val subManifest = try { app.get(subM3u8Url, headers = ReelFrenClient.htmlHeaders(subM3u8Url)).text } catch (ce: CancellationException) { throw ce } catch (_: Exception) { return null }
+        val subManifest = try { app.get(subM3u8Url, headers = ReelFrenClient.videoHeaders(subM3u8Url)).text } catch (ce: CancellationException) { throw ce } catch (_: Exception) { return null }
         val segments = subManifest.lineSequence().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }.toList()
         if (segments.isEmpty()) return null
         if (segments.size == 1) return resolveRelativeUrl(subM3u8Url, segments[0]).ifBlank { null }
         val sb = StringBuilder()
         for (seg in segments) {
             val segUrl = resolveRelativeUrl(subM3u8Url, seg)
-            try { sb.append(app.get(segUrl, headers = ReelFrenClient.htmlHeaders(segUrl)).text).append("\n") } catch (_: Exception) {}
+            try { sb.append(app.get(segUrl, headers = ReelFrenClient.videoHeaders(segUrl)).text).append("\n") } catch (_: Exception) {}
         }
         if (sb.isNotEmpty()) {
             val base64 = Base64.encodeToString(sb.toString().toByteArray(), Base64.NO_WRAP)
