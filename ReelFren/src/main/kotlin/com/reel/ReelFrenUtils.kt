@@ -9,6 +9,7 @@ import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -199,6 +200,12 @@ object ReelFrenStore {
         memoryUa[norm] = cleaned
         storePrefs?.edit()?.putString("ua_$norm", cleaned)?.apply()
     }
+
+    fun clearAll() {
+        memoryCookies.clear()
+        memoryUa.clear()
+        storePrefs?.edit()?.clear()?.apply()
+    }
 }
 
 object ReelFrenQuality {
@@ -321,9 +328,15 @@ object ReelFrenClient {
 
     private const val META_CACHE_TTL_MS = 30 * 60 * 1000L
     private const val CV_OMIT_TTL_MS = 15 * 60 * 1000L
+    private const val CF_FAILURE_COOLDOWN_MS = 20_000L
     private const val MAX_SEEN_KEYS = 24
     private const val MAX_SEEN_IDS_PER_KEY = 2000
     private const val MAX_META_CACHE_ENTRIES = 128
+
+    private val categoryTokenSplit = Regex("[^a-z0-9]+")
+    private val categoryNewWords = setOf("new", "newest", "newly")
+    private val categoryLatestWords = setOf("latest", "recent", "recently", "releases")
+    private val categoryBrowseWords = setOf("browse", "catalog", "catalogue", "discover")
 
     private data class TimedEntry<T>(val value: T, val expiresAt: Long)
 
@@ -366,8 +379,10 @@ object ReelFrenClient {
     private val resolvedCategoryBySlug = ConcurrentHashMap<String, TimedEntry<String>>()
     private val latestFeedSupportedBySlug = ConcurrentHashMap<String, TimedEntry<Boolean>>()
     private val omitCvUntilByScope = ConcurrentHashMap<String, Long>()
+    private val inFlightHome = ConcurrentHashMap<String, CompletableDeferred<List<HomeItem>>>()
 
     @Volatile private var currentApiVersion = "v21"
+    @Volatile private var cfCooldownUntilMs: Long = 0L
 
     private val chromeSpec = ConnectionSpec.Builder(ConnectionSpec.MODERN_TLS)
         .tlsVersions(TlsVersion.TLS_1_2, TlsVersion.TLS_1_3)
@@ -385,6 +400,14 @@ object ReelFrenClient {
 
     private fun apiBase() = ReelFrenStore.apiBase()
     private fun query(v: String) = URLEncoder.encode(v, "UTF-8")
+
+    fun clearRuntimeCaches() {
+        seenHomeIdsBySlug.clear()
+        resolvedCategoryBySlug.clear()
+        latestFeedSupportedBySlug.clear()
+        omitCvUntilByScope.clear()
+        cfCooldownUntilMs = 0L
+    }
 
     private fun isReelFrenDomain(host: String): Boolean =
         host.isNotEmpty() && (host == siteHost || host == apiHost || host == "reelfren.net" || host.endsWith(".reelfren.net"))
@@ -449,7 +472,7 @@ object ReelFrenClient {
 
     /**
      * Dynamically resolves the provider's best tab from /api/explore on reelfren.net.
-     * Priority: All -> New -> Browse -> selectedCategory -> "" (omit category param)
+     * Priority: Exact All -> All* (e.g. All Series, excluding All Time) -> Exact New -> New* -> Latest/Recent/Releases -> Browse/Catalog -> selectedCategory -> ""
      */
     private suspend fun resolveCategory(slug: String): String {
         if (slug.isBlank() || slug == "all_dramas") return ""
@@ -464,29 +487,63 @@ object ReelFrenClient {
 
         val root = runCatching { JSONObject(body) }.getOrNull() ?: return ""
         val categories = root.optJSONArray("categories")
-
-        fun findCategoryId(target: String): String? {
-            if (categories == null) return null
+        val entries = mutableListOf<Pair<String, String>>()
+        if (categories != null) {
             for (i in 0 until categories.length()) {
                 val obj = categories.optJSONObject(i) ?: continue
                 val id = obj.optString("id", "").trim()
                 val name = obj.optString("name", "").trim()
-                if (id.isNotEmpty() && (id.equals(target, ignoreCase = true) || name.equals(target, ignoreCase = true))) {
-                    return id
-                }
+                if (id.isNotEmpty()) entries += id to name
+            }
+        }
+
+        fun tokensOf(raw: String): List<String> =
+            raw.lowercase(Locale.ROOT).split(categoryTokenSplit).filter { it.isNotEmpty() }
+
+        fun isAllTime(tokens: List<String>): Boolean {
+            if ("alltime" in tokens) return true
+            for (i in 0 until tokens.size - 1) {
+                if (tokens[i] == "all" && tokens[i + 1] == "time") return true
+            }
+            return false
+        }
+
+        fun findMatch(predicate: (id: String, name: String, idTokens: List<String>, nameTokens: List<String>) -> Boolean): String? {
+            for ((id, name) in entries) {
+                val idTokens = tokensOf(id)
+                val nameTokens = tokensOf(name)
+                if (predicate(id, name, idTokens, nameTokens)) return id
             }
             return null
         }
 
         val selected = root.optString("selectedCategory", "").trim().takeIf { it.isNotEmpty() }
-        val resolved = findCategoryId("all")
-            ?: findCategoryId("new")
-            ?: findCategoryId("browse")
+        val resolved =
+            findMatch { id, name, _, _ ->
+                id.equals("all", ignoreCase = true) || name.equals("all", ignoreCase = true)
+            }
+            ?: findMatch { _, _, idTokens, nameTokens ->
+                ("all" in idTokens && !isAllTime(idTokens)) ||
+                ("all" in nameTokens && !isAllTime(nameTokens))
+            }
+            ?: findMatch { id, name, _, _ ->
+                id.equals("new", ignoreCase = true) || name.equals("new", ignoreCase = true)
+            }
+            ?: findMatch { _, _, idTokens, nameTokens ->
+                idTokens.any { it in categoryNewWords } || nameTokens.any { it in categoryNewWords }
+            }
+            ?: findMatch { _, _, idTokens, nameTokens ->
+                idTokens.any { it in categoryLatestWords } || nameTokens.any { it in categoryLatestWords }
+            }
+            ?: findMatch { _, _, idTokens, nameTokens ->
+                idTokens.any { it in categoryBrowseWords } || nameTokens.any { it in categoryBrowseWords }
+            }
             ?: selected
             ?: ""
 
         putTimed(resolvedCategoryBySlug, slug, resolved)
-        ReelFrenLog.d("Client.explore", "slug=$slug -> category='${resolved.ifEmpty { "<none>" }}'")
+        val available = entries.joinToString(", ") { (id, name) -> if (name.isNotEmpty()) "$id:$name" else id }
+        ReelFrenLog.d("Client.explore", "slug=$slug -> category='${resolved.ifEmpty { "<none>" }}' (available=[$available])")
         return resolved
     }
 
@@ -693,7 +750,17 @@ object ReelFrenClient {
             return FetchResult(result.code, result.text, "Empty response with existing clearance")
         }
 
+        if (System.currentTimeMillis() < cfCooldownUntilMs) {
+            ReelFrenLog.d("Client.cf", "Skipping CF solve (cooldown active) for url=$url")
+            return FetchResult(result.code, "", "Cloudflare Cooldown Active")
+        }
+
         apiMutex.withLock {
+            if (System.currentTimeMillis() < cfCooldownUntilMs) {
+                ReelFrenLog.d("Client.cf", "Skipping queued CF solve (cooldown active) for url=$url")
+                return FetchResult(result.code, "", "Cloudflare Cooldown Active")
+            }
+
             result = executeWithRetry(url, isApiCall)
 
             if (isApiCall && result.code in 502..504) return result
@@ -704,9 +771,12 @@ object ReelFrenClient {
 
             val poisonedCookie = ReelFrenStore.cookie(targetHost).ifBlank { ReelFrenStore.cookie(siteHost) }
             if (!ReelFrenCloudflare.solve(ReelFrenConfig.REEL_SITE, invalidatedCookie = poisonedCookie)) {
+                cfCooldownUntilMs = System.currentTimeMillis() + CF_FAILURE_COOLDOWN_MS
+                ReelFrenLog.d("Client.cf", "CF solve failed; activating ${CF_FAILURE_COOLDOWN_MS / 1000}s cooldown")
                 return FetchResult(0, "", "Cloudflare Solve Failed")
             }
 
+            cfCooldownUntilMs = 0L
             delay(500L)
             result = executeWithRetry(url, isApiCall)
 
@@ -726,6 +796,30 @@ object ReelFrenClient {
     }
 
     suspend fun home(slug: String, page: Int = 1, category: String = ""): List<HomeItem> {
+        val inFlightKey = "$slug|$page|$category"
+        val newDeferred = CompletableDeferred<List<HomeItem>>()
+        val existing = inFlightHome.putIfAbsent(inFlightKey, newDeferred)
+        if (existing != null) {
+            ReelFrenLog.d("Client.home", "Coalescing concurrent home request for key=$inFlightKey")
+            return existing.await()
+        }
+
+        return try {
+            val items = fetchHomeInternal(slug, page, category)
+            newDeferred.complete(items)
+            items
+        } catch (ce: CancellationException) {
+            newDeferred.complete(emptyList())
+            throw ce
+        } catch (t: Throwable) {
+            newDeferred.complete(emptyList())
+            throw t
+        } finally {
+            inFlightHome.remove(inFlightKey, newDeferred)
+        }
+    }
+
+    private suspend fun fetchHomeInternal(slug: String, page: Int, category: String): List<HomeItem> {
         val effectiveCategory = category.ifEmpty { resolveCategory(slug) }
         val cacheKey = if (effectiveCategory.isNotEmpty()) "${slug}_${effectiveCategory}" else slug
         val seenSet = getOrCreateSeenSet(cacheKey, reset = page <= 1)
@@ -761,6 +855,11 @@ object ReelFrenClient {
             seenSet.addAll(freshApiItems.map { it.id })
             ReelFrenLog.d("Client.home", "Step 1: API SUCCESS - slug=$slug page=$page raw=${apiItems.size} fresh=${freshApiItems.size}")
             return freshApiItems
+        }
+
+        if (!isScopedProvider) {
+            ReelFrenLog.d("Client.home", "Step 2: Skipping empty HTML fallback for global feed slug=$slug page=$page")
+            return emptyList()
         }
 
         val htmlEndpoint = homeHtmlUrl(slug, page, effectiveCategory)
