@@ -16,6 +16,8 @@ import com.lagradost.cloudstream3.newMovieSearchResponse
 import com.lagradost.cloudstream3.newTvSeriesLoadResponse
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -25,8 +27,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeout
-import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 
 class ReelFrenProvider : MainAPI() {
     override var name = "ReelFren"
@@ -38,17 +38,20 @@ class ReelFrenProvider : MainAPI() {
     override val hasDownloadSupport = true
     override val supportedTypes = setOf(TvType.AsianDrama, TvType.TvSeries, TvType.Movie)
 
+    private data class SearchCache(
+        val query: String,
+        val results: List<SearchResponse>,
+        val timestampMs: Long
+    )
+
     companion object {
-        private var cachedSearchQuery: String = ""
-        private var cachedSearchResults: List<SearchResponse> = emptyList()
-        private var cachedSearchTime: Long = 0L
         private const val CACHE_EXPIRY_MS = 10 * 60 * 1000L
 
-        private val bgSearchScope = CoroutineScope(Dispatchers.IO)
+        @Volatile private var searchCache: SearchCache? = null
+        @Volatile private var bgSearchJob: Job? = null
+
+        private val bgSearchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         private val homeSemaphore = Semaphore(4)
-        
-        // Single source of truth for deduplication per provider
-        private val seenIdsBySlug = ConcurrentHashMap<String, MutableSet<String>>()
     }
 
     override val mainPage
@@ -61,12 +64,6 @@ class ReelFrenProvider : MainAPI() {
         val slug = request.data
         val isPageOne = page <= 1
 
-        if (isPageOne) {
-            seenIdsBySlug.remove(slug)
-        }
-
-        val seenSet = seenIdsBySlug.computeIfAbsent(slug) { ConcurrentHashMap.newKeySet() }
-
         val items = homeSemaphore.withPermit {
             if (isPageOne) delay((60L..180L).random())
             ReelFrenClient.home(slug, page)
@@ -76,8 +73,7 @@ class ReelFrenProvider : MainAPI() {
             return newHomePageResponse(request.name, emptyList(), hasNext = false)
         }
 
-        val freshItems = items.filter { seenSet.add(it.id) }
-        return mapToHomePageResponse(request.name, slug, freshItems, hasNext = freshItems.isNotEmpty())
+        return mapToHomePageResponse(request.name, slug, items, hasNext = true)
     }
 
     private fun mapToHomePageResponse(
@@ -109,16 +105,16 @@ class ReelFrenProvider : MainAPI() {
         if (cleanQuery.isEmpty()) return emptyList()
 
         val now = System.currentTimeMillis()
-        if (cleanQuery == cachedSearchQuery && cachedSearchResults.isNotEmpty() && (now - cachedSearchTime) < CACHE_EXPIRY_MS) {
-            return cachedSearchResults
+        val cached = searchCache
+        if (cached != null && cached.query == cleanQuery && cached.results.isNotEmpty() && (now - cached.timestampMs) < CACHE_EXPIRY_MS) {
+            return cached.results
         }
 
         val activeProviders = ReelFrenStore.enabledProviders().values.toList().filter { it != "all_dramas" }
         if (activeProviders.isEmpty()) return emptyList()
 
-        cachedSearchQuery = cleanQuery
-        cachedSearchResults = emptyList()
-        cachedSearchTime = now
+        bgSearchJob?.cancel()
+        searchCache = SearchCache(cleanQuery, emptyList(), now)
 
         val primaryProviders = activeProviders.take(3)
         val secondaryProviders = activeProviders.drop(3)
@@ -146,9 +142,9 @@ class ReelFrenProvider : MainAPI() {
         }
 
         val distinctFast = fastResults.distinctBy { it.url }
-        cachedSearchResults = distinctFast
+        searchCache = SearchCache(cleanQuery, distinctFast, now)
 
-        bgSearchScope.launch {
+        bgSearchJob = bgSearchScope.launch {
             val secondaryResults = mutableListOf<SearchResponse>()
             for (slug in secondaryProviders) {
                 val items = runCatching { ReelFrenClient.search(slug, cleanQuery) }.getOrDefault(emptyList())
@@ -166,7 +162,10 @@ class ReelFrenProvider : MainAPI() {
                 delay(500L)
             }
             val allResults = (distinctFast + secondaryResults).distinctBy { it.url }
-            if (cachedSearchQuery == cleanQuery) cachedSearchResults = allResults
+            val current = searchCache
+            if (current == null || current.query == cleanQuery) {
+                searchCache = SearchCache(cleanQuery, allResults, System.currentTimeMillis())
+            }
         }
 
         return distinctFast
@@ -175,7 +174,7 @@ class ReelFrenProvider : MainAPI() {
     override suspend fun load(url: String): LoadResponse? {
         val (slug, id, _) = ReelFrenUrl.parse(url)
         if (id.isEmpty() || slug.isEmpty()) throw ErrorLoadingException("Invalid URL or missing ID")
-        
+
         val d: DetailInfo = ReelFrenClient.detail(slug, id) ?: throw ErrorLoadingException("Failed to load detail")
         val coverUrl = ReelFrenClient.absUrl(d.cover).takeIf { it.isNotBlank() }
 
