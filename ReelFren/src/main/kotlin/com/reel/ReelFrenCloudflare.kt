@@ -21,7 +21,6 @@ import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
-import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
@@ -78,6 +77,7 @@ object ReelFrenCloudflare {
                 Element.prototype.__cfOrigAttachShadow = Element.prototype.attachShadow;
                 Element.prototype.attachShadow = function(init) {
                     var sr = this.__cfOrigAttachShadow.call(this, init);
+                    window.__cfLastShadowHost = this;
                     window.__cfLastShadowRoot = sr;
                     return sr;
                 };
@@ -142,7 +142,7 @@ object ReelFrenCloudflare {
             val origins = listOf(url, "https://$host", "https://$host/")
             val cookieNames = linkedSetOf("cf_clearance", "__cf_bm", "_cfuvid")
             val expireAttrs = "Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT"
-            
+
             for (origin in origins) {
                 for (name in cookieNames) {
                     for (path in listOf("/", "/api")) {
@@ -166,7 +166,9 @@ object ReelFrenCloudflare {
                 cm.flush()
                 ReelFrenLog.d("CF/cookie", "Persisted cf_clearance for $host (len=${cookie.length})")
             }
-        } catch (e: Exception) {}
+        } catch (e: Exception) {
+            ReelFrenLog.t("CF/cookie", e)
+        }
     }
 
     private fun simulateTouchTap(web: WebView, handler: Handler, x: Float, y: Float) {
@@ -214,7 +216,9 @@ object ReelFrenCloudflare {
         ReelFrenCfState.solverScope.launch {
             try {
                 val act = activity() ?: return@launch ReelFrenCfState.completeAndEndSolve(host, session, false)
-                val residualToken = if (invalidatedCookie != null || forceInteractive) extractClearanceToken(CookieManager.getInstance().getCookie(url)) else ""
+                val residualToken = if (invalidatedCookie != null || forceInteractive) {
+                    runCatching { extractClearanceToken(CookieManager.getInstance().getCookie(url)) }.getOrDefault("")
+                } else ""
                 val rejectedTokens = setOf(staleToken, residualToken).filter { it.isNotEmpty() }.toSet()
 
                 if (invalidatedCookie != null || forceInteractive) scrubStaleClearance(url, host)
@@ -224,6 +228,7 @@ object ReelFrenCloudflare {
                 else if (!session.allowInteractive.get()) ReelFrenCfState.completeAndEndSolve(host, session, false)
                 else showInteractiveDialog(act, url, host, rejectedTokens, session)
             } catch (t: Throwable) {
+                ReelFrenLog.t("CF/solve", t)
                 ReelFrenCfState.completeAndEndSolve(host, session, false)
             }
         }
@@ -239,7 +244,7 @@ object ReelFrenCloudflare {
             var freshTokenCount = 0
             var mainFrameError: String? = null
             val handler = Handler(Looper.getMainLooper())
-            
+
             // [FIX] Force exact match with Client's TLS fingerprint spoofing
             val ua = ReelFrenClient.GLOBAL_MOBILE_UA
             val cookies = CookieManager.getInstance().apply { setAcceptCookie(true) }
@@ -263,12 +268,26 @@ object ReelFrenCloudflare {
             cookies.setAcceptThirdPartyCookies(web, true)
             container.addView(web)
 
+            fun destroyWebViewOnMain() {
+                runCatching {
+                    web.stopLoading()
+                    web.webViewClient = WebViewClient()
+                    container.removeView(web)
+                    decor.removeView(container)
+                    web.destroy()
+                }
+            }
+
             fun finish(success: Boolean) {
                 if (!done.compareAndSet(false, true)) return
                 session.abortSilent = null
                 handler.removeCallbacksAndMessages(null)
                 if (success) persistCookie(url, host, ua)
-                runCatching { container.removeView(web); decor.removeView(container); web.destroy() }
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    destroyWebViewOnMain()
+                } else {
+                    handler.post { destroyWebViewOnMain() }
+                }
                 if (cont.isActive) cont.resume(success)
             }
             session.abortSilent = { handler.post { finish(false) } }
@@ -308,9 +327,12 @@ object ReelFrenCloudflare {
                     web.evaluateJavascript(locateJs) { res ->
                         if (done.get() || settling.get()) return@evaluateJavascript
                         val raw = res?.trim('"').orEmpty()
-                        if (raw.isEmpty()) return@evaluateJavascript
+                        if (raw.isEmpty() || raw.equals("null", ignoreCase = true)) return@evaluateJavascript
                         val parts = raw.split(",")
-                        simulateTouchTap(web, handler, parts[0].toFloat(), parts[1].toFloat())
+                        if (parts.size != 2) return@evaluateJavascript
+                        val tapX = parts[0].toFloatOrNull() ?: return@evaluateJavascript
+                        val tapY = parts[1].toFloatOrNull() ?: return@evaluateJavascript
+                        simulateTouchTap(web, handler, tapX, tapY)
                     }
                 }
             }
@@ -324,7 +346,10 @@ object ReelFrenCloudflare {
                 }
                 override fun onPageFinished(v: WebView?, u: String?) { if (!done.get()) checkAndAutoInteract(0) }
                 override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
-                    if (request?.isForMainFrame == true) mainFrameError = "${error?.errorCode}: ${error?.description}"
+                    if (request?.isForMainFrame == true) {
+                        mainFrameError = "${error?.errorCode}: ${error?.description}"
+                        ReelFrenLog.d("CF/silent", "Main-frame error on $host: $mainFrameError")
+                    }
                 }
                 override fun onReceivedHttpError(v: WebView?, req: WebResourceRequest?, err: WebResourceResponse?) {
                     if (req?.isForMainFrame == true && err?.statusCode in 500..599 && err?.statusCode != 503) finish(false)
@@ -353,13 +378,14 @@ object ReelFrenCloudflare {
     @SuppressLint("SetJavaScriptEnabled")
     private fun showInteractiveDialog(activity: Activity, url: String, host: String, rejectedTokens: Set<String>, session: SolveSession) {
         if (activity.isFinishing || activity.isDestroyed) { ReelFrenCfState.completeAndEndSolve(host, session, false); return }
-        
+
         val resolved = AtomicBoolean(false)
         val settling = AtomicBoolean(false)
         var freshTokenCount = 0
         val handler = Handler(Looper.getMainLooper())
-        var webRef: WebView? = null; var dialogRef: Dialog? = null
-        
+        var webRef: WebView? = null
+        var dialogRef: Dialog? = null
+
         // [FIX] Force exact match with Client's TLS fingerprint spoofing
         val ua = ReelFrenClient.GLOBAL_MOBILE_UA
         val cookies = CookieManager.getInstance().apply { setAcceptCookie(true) }
@@ -369,7 +395,16 @@ object ReelFrenCloudflare {
             handler.removeCallbacksAndMessages(null)
             if (success) persistCookie(url, host, ua)
             ReelFrenCfState.completeAndEndSolve(host, session, success)
-            handler.post { runCatching { webRef?.destroy(); dialogRef?.dismiss() } }
+            handler.post {
+                runCatching {
+                    webRef?.stopLoading()
+                    webRef?.webViewClient = WebViewClient()
+                    webRef?.destroy()
+                }
+                runCatching { dialogRef?.dismiss() }
+                webRef = null
+                dialogRef = null
+            }
         }
 
         try {
@@ -418,6 +453,9 @@ object ReelFrenCloudflare {
             }
             handler.postDelayed(watchdog, 1_500L)
             wv.loadUrl(url)
-        } catch (e: Exception) { finish(false) }
+        } catch (e: Exception) {
+            ReelFrenLog.t("CF/interactive", e)
+            finish(false)
+        }
     }
 }
