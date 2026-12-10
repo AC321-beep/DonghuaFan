@@ -22,6 +22,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.Locale
 
 class ReelFrenProvider : MainAPI() {
     override var name = "ReelFren"
@@ -42,6 +43,13 @@ class ReelFrenProvider : MainAPI() {
     companion object {
         private const val CACHE_EXPIRY_MS = 10 * 60 * 1000L
         private const val SEARCH_TIMEOUT_MS = 8_000L
+
+        private val wordSplitRegex = Regex("[^a-z0-9]+")
+        private val stopWords = setOf(
+            "a", "an", "the", "is", "am", "are", "was", "were", "be", "been",
+            "of", "in", "on", "at", "to", "for", "and", "or", "but", "by",
+            "with", "from", "as", "it", "its", "my", "his", "her", "our", "your"
+        )
 
         @Volatile private var searchCache: SearchCache? = null
 
@@ -95,6 +103,32 @@ class ReelFrenProvider : MainAPI() {
         return newHomePageResponse(name, mapped, hasNext = hasNext)
     }
 
+    private fun tokenize(text: String): Set<String> =
+        text.lowercase(Locale.ROOT)
+            .split(wordSplitRegex)
+            .filter { it.isNotEmpty() }
+            .toSet()
+
+    private fun matchesQuery(title: String, cleanQuery: String): Boolean {
+        val lowerQuery = cleanQuery.lowercase(Locale.ROOT)
+        val lowerTitle = title.lowercase(Locale.ROOT)
+        if (lowerTitle.contains(lowerQuery)) return true
+
+        val keyWords = lowerQuery
+            .split(wordSplitRegex)
+            .filter { it.length >= 3 && it !in stopWords }
+            .distinct()
+
+        if (keyWords.isEmpty()) {
+            return lowerTitle.contains(lowerQuery)
+        }
+
+        val titleTokens = tokenize(title)
+        val matchedCount = keyWords.count { kw -> kw in titleTokens || lowerTitle.contains(kw) }
+        val minRequired = if (keyWords.size == 1) 1 else minOf(2, keyWords.size)
+        return matchedCount >= minRequired
+    }
+
     override suspend fun search(query: String): List<SearchResponse>? {
         val cleanQuery = query.trim()
         if (cleanQuery.isEmpty()) return emptyList()
@@ -117,6 +151,7 @@ class ReelFrenProvider : MainAPI() {
         ReelFrenLog.d("Provider.search", "Searching '$cleanQuery' across ${activeProviders.size} providers")
 
         val collected = mutableListOf<SearchResponse>()
+        var rawHitCount = 0
 
         withTimeoutOrNull(SEARCH_TIMEOUT_MS) {
             coroutineScope {
@@ -133,6 +168,7 @@ class ReelFrenProvider : MainAPI() {
                             }
                             items.mapNotNull { item ->
                                 if (item.id.isEmpty() || item.title.isEmpty()) return@mapNotNull null
+                                if (!matchesQuery(item.title, cleanQuery)) return@mapNotNull null
                                 val actualSlug = item.provider.ifEmpty { slug }
                                 newMovieSearchResponse(item.title, ReelFrenUrl.page(actualSlug, item.id), TvType.AsianDrama) {
                                     this.posterUrl = ReelFrenClient.absUrl(item.cover).takeIf { it.isNotBlank() }
@@ -151,6 +187,7 @@ class ReelFrenProvider : MainAPI() {
                     }
                     if (part.isNotEmpty()) {
                         synchronized(collected) {
+                            rawHitCount += part.size
                             collected.addAll(part)
                         }
                     }
@@ -165,7 +202,7 @@ class ReelFrenProvider : MainAPI() {
 
         ReelFrenLog.d(
             "Provider.search",
-            "Finished search '$cleanQuery' in ${System.currentTimeMillis() - startedAtMs}ms -> ${uniqueResults.size} unique results"
+            "Finished search '$cleanQuery' in ${System.currentTimeMillis() - startedAtMs}ms -> ${uniqueResults.size} matched results (from $rawHitCount raw matches)"
         )
         return uniqueResults
     }
