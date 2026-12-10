@@ -74,5 +74,6 @@ class AnimeKillPlugin : Plugin() {
         registerMainAPI(AnimeKillProvider())
         registerExtractorAPI(AnimeKillRumbleExtractor())
         registerExtractorAPI(AnimeKillOdyseeExtractor())
+        registerExtractorAPI(AnimeKillOkRuExtractor())
     }
 }
