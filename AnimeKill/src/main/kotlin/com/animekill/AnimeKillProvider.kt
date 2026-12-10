@@ -52,7 +52,7 @@ class AnimeKillProvider : MainAPI() {
         private val RE_EP_BADGE = Regex("""(?:ep|episode)\s*(\d+)""", RegexOption.IGNORE_CASE)
         private val RE_RSC_CHUNKS = Regex("""self\.__next_f\.push\(\[1,"(.*?)"\]\)""")
         private val RE_RSC_ITEM = Regex("""\{[^{}]*"(?:slug|anime_id)"\s*:\s*"([^"]+)"[^{}]*\}""")
-        private val RE_DM_ID = Regex("""/(?:embed/)?video/([a-zA-Z0-9]+)""", RegexOption.IGNORE_CASE)
+        private val RE_DM_ID = Regex("""(?:[?&]video=|/(?:embed/)?video/)([a-zA-Z0-9]+)""", RegexOption.IGNORE_CASE)
         private val RE_DOOD_ID = Regex("""/[ed]/([a-zA-Z0-9]+)""", RegexOption.IGNORE_CASE)
 
         private val RE_LANG_INDO = Regex("""\b(indonesia|indo|bahasa)\b""", RegexOption.IGNORE_CASE)
@@ -156,7 +156,13 @@ class AnimeKillProvider : MainAPI() {
         if (href.isBlank()) return null
 
         val rawTitle = a.selectFirst("h3")?.text()?.trim()
-            ?.ifEmpty { a.selectFirst("img")?.attr("alt")?.removePrefix("Watch ")?.substringBefore(" English Subbed")?.substringBefore(" on AnimeKill")?.trim() }
+            ?.ifEmpty {
+                a.selectFirst("img")?.attr("alt")
+                    ?.removePrefix("Watch ")
+                    ?.substringBefore(" English Subbed")
+                    ?.substringBefore(" on AnimeKill")
+                    ?.trim()
+            }
             ?: a.attr("title").trim()
         val title = cleanHtmlText(rawTitle)
         if (title.isEmpty()) return null
@@ -244,7 +250,6 @@ class AnimeKillProvider : MainAPI() {
             else -> parseAllCards(doc).ifEmpty { parseRscCards(response.text) }
         }
 
-        // Fallback to homepage "Latest Releases" section if /latest returns 0 items (e.g. transient CF throttling)
         if (items.isEmpty() && request.name == "Latest" && page == 1) {
             AnimeKillLogger.w("[MainPage] /latest returned 0 items (code=${response?.code}), falling back to homepage Latest Releases")
             val homeRes = withTimeoutOrNull(NETWORK_TIMEOUT_MS) {
@@ -366,7 +371,6 @@ class AnimeKillProvider : MainAPI() {
             .replace(Regex("""\s+(?:Episode|Ep)\s+\d+.*$""", RegexOption.IGNORE_CASE), "")
             .trim()
 
-        // Prefer small_poster (/poster/<slug>.webp) because -hd.webp occasionally returns HTTP 502
         val poster = normalizePoster(
             animeJson?.optString("small_poster", "")?.takeIf { it.isNotBlank() }
                 ?: animeJson?.optString("large_poster", "")?.takeIf { it.isNotBlank() }
@@ -470,8 +474,7 @@ class AnimeKillProvider : MainAPI() {
     }
 
     private fun buildCleanServerName(link: ExtractorLink, rawServerName: String): String {
-        val providerPrefix = when {
-            rawServerName.contains("animexin", ignoreCase = true) -> "AX"
+        val providerSuffix = when {
             rawServerName.contains("animekhor", ignoreCase = true) -> "AK"
             else -> ""
         }
@@ -497,6 +500,7 @@ class AnimeKillProvider : MainAPI() {
             .replace(RE_SQUARE_CLEAN, "")
             .replace(RE_ROUND_CLEAN, "")
             .replace(RE_ANGLE_CLEAN, "")
+            .replace(Regex("""\bAX\b""", RegexOption.IGNORE_CASE), "")
             .trim()
 
         if (hostLabel.isEmpty() || hostLabel.equals(this.name, ignoreCase = true)) {
@@ -517,8 +521,8 @@ class AnimeKillProvider : MainAPI() {
                 append(badgeParts.joinToString(" • "))
                 append("]")
             }
-            if (providerPrefix.isNotEmpty() && !hostLabel.contains(providerPrefix, ignoreCase = true)) {
-                append(" ($providerPrefix)")
+            if (providerSuffix.isNotEmpty() && !hostLabel.contains(providerSuffix, ignoreCase = true)) {
+                append(" ($providerSuffix)")
             }
         }.trim()
     }
@@ -667,12 +671,29 @@ class AnimeKillProvider : MainAPI() {
                     }
                 }
 
+                embedUrl.contains("geo.dailymotion.com", ignoreCase = true) -> {
+                    AnimeKillLogger.d("[Resolve] GeoDailymotion ($serverName) -> $embedUrl")
+                    withTimeoutOrNull(EXTRACTOR_TIMEOUT_MS) {
+                        AnimeKillGeoDailymotionExtractor().getUrl(embedUrl, refererUrl, subCallback, linkCallback)
+                    }
+                    if (!emittedForServer.get()) {
+                        val dmId = RE_DM_ID.find(embedUrl)?.groupValues?.get(1)
+                        if (dmId != null) {
+                            val fallbackDm = "https://www.dailymotion.com/video/$dmId"
+                            AnimeKillLogger.d("[Resolve] GeoDailymotion fallback -> $fallbackDm")
+                            withTimeoutOrNull(EXTRACTOR_TIMEOUT_MS) {
+                                loadExtractor(fallbackDm, mainUrl, subCallback, linkCallback)
+                            }
+                        }
+                    }
+                }
+
                 embedUrl.contains("dailymotion.com", ignoreCase = true) -> {
                     val dmId = RE_DM_ID.find(embedUrl)?.groupValues?.get(1)
                     val normalizedDm = if (dmId != null) {
                         "https://www.dailymotion.com/video/$dmId"
                     } else {
-                        embedUrl.substringBefore("?").replace("/embed/video/", "/video/")
+                        embedUrl.replace("/embed/video/", "/video/")
                     }
                     AnimeKillLogger.d("[Resolve] Dailymotion ($serverName) -> $normalizedDm")
                     withTimeoutOrNull(EXTRACTOR_TIMEOUT_MS) {
