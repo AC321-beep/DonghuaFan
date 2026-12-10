@@ -6,6 +6,119 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import org.jsoup.Jsoup
 
+class AnimeKillGeoDailymotionExtractor : ExtractorApi() {
+    override var name = "Dailymotion"
+    override var mainUrl = "https://geo.dailymotion.com"
+    override val requiresReferer = true
+
+    companion object {
+        private const val FETCH_TIMEOUT_MS = 12_000L
+        private const val USER_AGENT =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+
+        private fun extractPlayerConfigJson(html: String): String? {
+            val marker = "window.__PLAYER_CONFIG__"
+            val idx = html.indexOf(marker)
+            if (idx == -1) return null
+            val braceStart = html.indexOf('{', idx + marker.length)
+            if (braceStart == -1) return null
+
+            var depth = 0
+            var inString = false
+            var escaped = false
+
+            for (i in braceStart until html.length) {
+                val ch = html[i]
+                if (escaped) { escaped = false; continue }
+                if (ch == '\\') { escaped = true; continue }
+                if (ch == '"') { inString = !inString; continue }
+                if (!inString) {
+                    if (ch == '{') depth++
+                    else if (ch == '}') {
+                        depth--
+                        if (depth == 0) return html.substring(braceStart, i + 1)
+                    }
+                }
+            }
+            return null
+        }
+    }
+
+    override suspend fun getUrl(
+        url: String,
+        referer: String?,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        val effectiveReferer = referer?.takeIf { it.isNotBlank() } ?: "https://animekill.com/"
+        val reqHeaders = mapOf(
+            "User-Agent" to USER_AGENT,
+            "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language" to "en-US,en;q=0.9",
+            "Referer" to effectiveReferer
+        )
+
+        AnimeKillLogger.d("[Extractor:GeoDM] Fetching: $url (referer=$effectiveReferer)")
+        val response = withTimeoutOrNull(FETCH_TIMEOUT_MS) {
+            runCatching { app.get(url, headers = reqHeaders) }.getOrNull()
+        } ?: return
+
+        val configJson = extractPlayerConfigJson(response.text)
+        if (configJson == null) {
+            AnimeKillLogger.w("[Extractor:GeoDM] No __PLAYER_CONFIG__ found on $url")
+            return
+        }
+
+        val root = runCatching { JSONObject(configJson) }.getOrNull() ?: return
+        val critical = root.optJSONObject("criticalMetadata")
+        val streamObj = critical?.optJSONObject("stream")
+        val streamUrl = streamObj?.optString("url", "")
+            ?.replace("\\/", "/")
+            ?.trim()
+            .orEmpty()
+
+        if (streamUrl.isEmpty() || !streamUrl.startsWith("http")) {
+            AnimeKillLogger.w("[Extractor:GeoDM] criticalMetadata.stream.url missing/empty for $url")
+            return
+        }
+
+        val v1st = root.optJSONObject("dmInternalData")?.optString("v1st", "").orEmpty()
+        val setCookies = response.headers.toMultimap()["Set-Cookie"].orEmpty()
+            .map { it.substringBefore(";").trim() }
+            .filter { it.isNotEmpty() }
+
+        val cookieHeader = buildList {
+            if (v1st.isNotEmpty() && setCookies.none { it.startsWith("v1st=") }) {
+                add("v1st=$v1st")
+            }
+            addAll(setCookies)
+        }.distinct().joinToString("; ")
+
+        val streamHeaders = buildMap {
+            put("User-Agent", USER_AGENT)
+            put("Referer", "https://geo.dailymotion.com/")
+            put("Origin", "https://geo.dailymotion.com")
+            if (cookieHeader.isNotEmpty()) put("Cookie", cookieHeader)
+        }
+
+        val isHls = streamUrl.contains(".m3u8", ignoreCase = true)
+        AnimeKillLogger.d("[Extractor:GeoDM] Found stream (${if (isHls) "M3U8" else "VIDEO"}): $streamUrl")
+
+        callback(
+            newExtractorLink(
+                name,
+                if (isHls) "$name (Auto)" else name,
+                streamUrl,
+                if (isHls) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+            ) {
+                this.referer = "https://geo.dailymotion.com/"
+                this.headers = streamHeaders
+                this.quality = Qualities.Unknown.value
+            }
+        )
+    }
+}
+
 class AnimeKillOkRuExtractor : ExtractorApi() {
     override var name = "Ok.ru"
     override var mainUrl = "https://ok.ru"
@@ -70,7 +183,6 @@ class AnimeKillOkRuExtractor : ExtractorApi() {
         if (metadataStr.isBlank()) return
         val metadata = runCatching { JSONObject(metadataStr) }.getOrNull() ?: return
 
-        // 1. HLS manifest (adaptive bitrate)
         val hlsUrl = metadata.optString("hlsManifestUrl", "")
             .ifBlank { metadata.optString("hlsMasterPlaylistUrl", "") }
             .replace("\\/", "/")
@@ -85,7 +197,6 @@ class AnimeKillOkRuExtractor : ExtractorApi() {
             )
         }
 
-        // 2. Direct MP4 quality variants
         val videos = metadata.optJSONArray("videos") ?: return
         for (i in 0 until videos.length()) {
             val v = videos.optJSONObject(i) ?: continue
