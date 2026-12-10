@@ -328,7 +328,7 @@ object ReelFrenClient {
 
     private const val META_CACHE_TTL_MS = 30 * 60 * 1000L
     private const val CV_OMIT_TTL_MS = 15 * 60 * 1000L
-    private const val CF_FAILURE_COOLDOWN_MS = 20_000L
+    private const val CF_FAILURE_COOLDOWN_MS = 5_000L
     private const val MAX_SEEN_KEYS = 24
     private const val MAX_SEEN_IDS_PER_KEY = 2000
     private const val MAX_META_CACHE_ENTRIES = 128
@@ -400,6 +400,8 @@ object ReelFrenClient {
 
     private fun apiBase() = ReelFrenStore.apiBase()
     private fun query(v: String) = URLEncoder.encode(v, "UTF-8")
+
+    private fun isCfCooldownActive(): Boolean = System.currentTimeMillis() < cfCooldownUntilMs
 
     fun clearRuntimeCaches() {
         seenHomeIdsBySlug.clear()
@@ -728,7 +730,12 @@ object ReelFrenClient {
 
         if (isApiCall && result.code in 502..504) return result
 
-        val isChallenge = ReelFrenCloudflare.isChallengeResponse(result.text)
+        var isChallenge = ReelFrenCloudflare.isChallengeResponse(result.text)
+        if (!isChallenge && result.code == 0) {
+            ReelFrenLog.d("Client.cf", "Transport error (code=0, err=${result.errorMsg}) - skipping CF solve for url=$url")
+            return result
+        }
+
         if (!isChallenge && result.code in listOf(400, 401, 403, 404, 405)) {
             return FetchResult(result.code, result.text, result.errorMsg.ifBlank { "HTTP ${result.code}" })
         }
@@ -741,6 +748,11 @@ object ReelFrenClient {
                 .replace("?provider=&", "?provider=")
             result = executeWithRetry(newUrl, true)
             if (result.code in 502..504) return result
+            isChallenge = ReelFrenCloudflare.isChallengeResponse(result.text)
+            if (!isChallenge && result.code == 0) {
+                ReelFrenLog.d("Client.cf", "Transport error after cv-strip (code=0, err=${result.errorMsg}) - skipping CF solve for url=$newUrl")
+                return result
+            }
         }
 
         if (!isChallenge && (result.text.isNotEmpty() || result.code in 200..299)) return result
@@ -750,13 +762,13 @@ object ReelFrenClient {
             return FetchResult(result.code, result.text, "Empty response with existing clearance")
         }
 
-        if (System.currentTimeMillis() < cfCooldownUntilMs) {
+        if (isCfCooldownActive()) {
             ReelFrenLog.d("Client.cf", "Skipping CF solve (cooldown active) for url=$url")
             return FetchResult(result.code, "", "Cloudflare Cooldown Active")
         }
 
         apiMutex.withLock {
-            if (System.currentTimeMillis() < cfCooldownUntilMs) {
+            if (isCfCooldownActive()) {
                 ReelFrenLog.d("Client.cf", "Skipping queued CF solve (cooldown active) for url=$url")
                 return FetchResult(result.code, "", "Cloudflare Cooldown Active")
             }
@@ -765,11 +777,19 @@ object ReelFrenClient {
 
             if (isApiCall && result.code in 502..504) return result
             val stillChallenge = ReelFrenCloudflare.isChallengeResponse(result.text)
+            if (!stillChallenge && result.code == 0) {
+                ReelFrenLog.d("Client.cf", "Queued transport error (code=0, err=${result.errorMsg}) - skipping CF solve for url=$url")
+                return result
+            }
             if (!stillChallenge && (result.text.isNotEmpty() || result.code in listOf(400, 401, 403, 404, 405))) {
                 return result
             }
 
             val poisonedCookie = ReelFrenStore.cookie(targetHost).ifBlank { ReelFrenStore.cookie(siteHost) }
+            ReelFrenLog.d(
+                "Client.cf",
+                "Triggering CF solve - code=${result.code} size=${result.text.length} isChallenge=$stillChallenge hasCookie=${poisonedCookie.isNotBlank()} err=${result.errorMsg} url=$url"
+            )
             if (!ReelFrenCloudflare.solve(ReelFrenConfig.REEL_SITE, invalidatedCookie = poisonedCookie)) {
                 cfCooldownUntilMs = System.currentTimeMillis() + CF_FAILURE_COOLDOWN_MS
                 ReelFrenLog.d("Client.cf", "CF solve failed; activating ${CF_FAILURE_COOLDOWN_MS / 1000}s cooldown")
@@ -779,9 +799,14 @@ object ReelFrenClient {
             cfCooldownUntilMs = 0L
             delay(500L)
             result = executeWithRetry(url, isApiCall)
+            val postChallenge = ReelFrenCloudflare.isChallengeResponse(result.text)
+            ReelFrenLog.d(
+                "Client.cf",
+                "Post-solve retry - code=${result.code} size=${result.text.length} isChallenge=$postChallenge err=${result.errorMsg} url=$url"
+            )
 
             if (isApiCall && result.code in 502..504) return result
-            if (result.text.isEmpty() || ReelFrenCloudflare.isChallengeResponse(result.text)) {
+            if (result.text.isEmpty() || postChallenge) {
                 return FetchResult(result.code, "", "Cloudflare Challenge Blocked")
             }
             return result
@@ -820,7 +845,17 @@ object ReelFrenClient {
     }
 
     private suspend fun fetchHomeInternal(slug: String, page: Int, category: String): List<HomeItem> {
+        if (isCfCooldownActive()) {
+            ReelFrenLog.d("Client.home", "Short-circuiting home fetch (CF cooldown active) for slug=$slug page=$page")
+            return emptyList()
+        }
+
         val effectiveCategory = category.ifEmpty { resolveCategory(slug) }
+        if (isCfCooldownActive()) {
+            ReelFrenLog.d("Client.home", "Short-circuiting after explore (CF cooldown active) for slug=$slug page=$page")
+            return emptyList()
+        }
+
         val cacheKey = if (effectiveCategory.isNotEmpty()) "${slug}_${effectiveCategory}" else slug
         val seenSet = getOrCreateSeenSet(cacheKey, reset = page <= 1)
 
@@ -839,6 +874,11 @@ object ReelFrenClient {
 
         var (apiItems, freshApiItems) = fetchApiPage(useLatestFeed)
 
+        if (freshApiItems.isEmpty() && isCfCooldownActive()) {
+            ReelFrenLog.d("Client.home", "Skipping fallbacks (CF cooldown active) for slug=$slug page=$page")
+            return emptyList()
+        }
+
         if (freshApiItems.isEmpty() && useLatestFeed) {
             ReelFrenLog.d("Client.home", "Step 1b: API feed=latest empty/dup - retrying without feed param for slug=$slug page=$page")
             val retryResult = fetchApiPage(false)
@@ -855,6 +895,11 @@ object ReelFrenClient {
             seenSet.addAll(freshApiItems.map { it.id })
             ReelFrenLog.d("Client.home", "Step 1: API SUCCESS - slug=$slug page=$page raw=${apiItems.size} fresh=${freshApiItems.size}")
             return freshApiItems
+        }
+
+        if (isCfCooldownActive()) {
+            ReelFrenLog.d("Client.home", "Skipping HTML fallback (CF cooldown active) for slug=$slug page=$page")
+            return emptyList()
         }
 
         if (!isScopedProvider) {
