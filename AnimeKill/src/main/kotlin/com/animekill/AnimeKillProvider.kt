@@ -607,13 +607,40 @@ class AnimeKillProvider : MainAPI() {
             isDead
         }.toMutableList()
 
-        if (servers.isEmpty() && fallbackEmbed.isNotEmpty()) {
+      if (servers.isEmpty() && fallbackEmbed.isNotEmpty()) {
             AnimeKillLogger.d("[LoadLinks] API empty, using RSC fallback embed: $fallbackEmbed")
-            servers += ParserServerItem(serverName = "Default [ENGLISH]", decodeUrl = fallbackEmbed)
+            servers += ParserServerItem(serverName = "Default", decodeUrl = fallbackEmbed)
         }
 
-        AnimeKillLogger.d("[LoadLinks] Active servers=${servers.size} (raw=${rawServers.size}) for $slug ep=$epNum")
-        if (servers.isEmpty()) return false
+        if (servers.isEmpty()) {
+            AnimeKillLogger.w("[LoadLinks] Parser returned 0 servers (raw=${rawServers.size}, bodyLen=${rawJson.length}), checking episode page: $refererUrl")
+            val epHtml = withTimeoutOrNull(NETWORK_TIMEOUT_MS) {
+                runCatching { app.get(refererUrl, headers = htmlHeaders()).text }.getOrNull()
+            }.orEmpty()
+
+            val recoveredUrls = linkedSetOf<String>()
+            val rsc = extractRscStream(epHtml)
+            val host = Regex(""""video_host"\s*:\s*"([^"]+)"""").find(rsc)?.groupValues?.get(1).orEmpty().trim()
+            val vPath = Regex(""""video_path"\s*:\s*"([^"]+)"""").find(rsc)?.groupValues?.get(1).orEmpty().trim()
+            if (host.isNotEmpty() && vPath.isNotEmpty()) {
+                recoveredUrls += "https://$host$vPath"
+            }
+
+            val embedRegex = Regex(
+                """https?://(?:geo\.dailymotion\.com|www\.dailymotion\.com|dailymotion\.com|www\.youtube\.com/embed|ok\.ru/videoembed|rumble\.com/embed|odysee\.com/\$/embed)[^"'\s<>\\]+""",
+                RegexOption.IGNORE_CASE
+            )
+            embedRegex.findAll(rsc + "\n" + epHtml).forEach { m ->
+                recoveredUrls += m.value.replace("\\/", "/")
+            }
+
+            recoveredUrls.forEach { u ->
+                servers += ParserServerItem(serverName = "Episode Embed", decodeUrl = u)
+            }
+            if (recoveredUrls.isNotEmpty()) {
+                AnimeKillLogger.d("[LoadLinks] Recovered ${recoveredUrls.size} embed(s) from episode page")
+            }
+        }
 
         val semaphore = Semaphore(MAX_CONCURRENT_SOURCES)
 
