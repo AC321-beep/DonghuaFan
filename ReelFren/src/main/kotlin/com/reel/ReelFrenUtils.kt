@@ -596,7 +596,7 @@ object ReelFrenClient {
         p += "q=${query(term)}"
         p += "lang=en"
         if (slug.isNotEmpty() && slug != "all_dramas") p += "provider=${query(slug)}"
-        return "${apiBase()}/api/search?${p.joinToString("&")}"
+        return "${ReelFrenConfig.REEL_SITE}/api/search?${p.joinToString("&")}"
     }
 
     fun searchHtmlUrl(slug: String, term: String): String {
@@ -925,25 +925,30 @@ object ReelFrenClient {
     }
 
     suspend fun search(slug: String, term: String): List<HomeItem> {
-        ReelFrenLog.d("Client.search", "Step 1: API - Attempting API search for term='$term'")
-        val jsonStr = get(searchUrl(slug, term), isApiCall = true)
-        val apiItems = jsonStr?.let(ReelFrenParse::homeItems).orEmpty()
-
-        if (apiItems.isNotEmpty()) {
-            ReelFrenLog.d("Client.search", "Step 1: API SUCCESS - Returned ${apiItems.size} items.")
-            return apiItems
-        }
-
-        ReelFrenLog.d("Client.search", "Step 2: HTML Fallback - API search failed/empty. Attempting HTML fetch.")
-        val htmlStr = get(searchHtmlUrl(slug, term), isApiCall = false)
-        if (htmlStr.isNullOrEmpty()) {
-            ReelFrenLog.d("Client.search", "Step 2: HTML Fallback FAILED - HTML response is empty.")
+        val cleanSlug = slug.trim().lowercase(Locale.ROOT)
+        val cleanTerm = term.trim()
+        if (cleanTerm.isEmpty() || cleanSlug.isEmpty() || cleanSlug == "all_dramas") {
+            ReelFrenLog.d("Client.search", "Skipping search - invalid slug='$slug' or empty term='$term'")
             return emptyList()
         }
 
-        val htmlItems = ReelFrenParse.searchHtml(htmlStr, slug, term)
-        ReelFrenLog.d("Client.search", "Step 2: HTML Fallback SUCCESS - Returned ${htmlItems.size} items.")
-        return htmlItems
+        val url = searchUrl(cleanSlug, cleanTerm)
+        ReelFrenLog.d("Client.search", "Step 1: API - slug=$cleanSlug term='$cleanTerm' url=$url")
+        val res = getDetailed(url, isApiCall = true)
+        val preview = if (res.text.length <= 140) res.text else "${res.text.take(140)}..."
+        ReelFrenLog.d(
+            "Client.search",
+            "API Search Response - slug=$cleanSlug code=${res.code} size=${res.text.length} err=${res.errorMsg} body=$preview"
+        )
+
+        if (res.code == 200 && res.text.isNotEmpty()) {
+            val apiItems = ReelFrenParse.homeItems(res.text)
+            ReelFrenLog.d("Client.search", "Step 1: API SUCCESS - slug=$cleanSlug returned=${apiItems.size} items.")
+            return apiItems
+        }
+
+        ReelFrenLog.d("Client.search", "Step 1: API FAILED/EMPTY - slug=$cleanSlug code=${res.code}")
+        return emptyList()
     }
 
     suspend fun detail(slug: String, id: String): DetailInfo? {
