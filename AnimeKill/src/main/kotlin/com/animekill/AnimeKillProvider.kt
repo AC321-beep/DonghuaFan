@@ -15,6 +15,7 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
+import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URLDecoder
@@ -37,7 +38,7 @@ class AnimeKillProvider : MainAPI() {
     override var lang = "zh"
     override val hasMainPage = true
     override val hasDownloadSupport = true
-    override val supportedTypes = setOf(TvType.Anime)
+    override val supportedTypes = setOf(TvType.Anime, TvType.AnimeMovie)
 
     companion object {
         private const val USER_AGENT =
@@ -51,23 +52,44 @@ class AnimeKillProvider : MainAPI() {
         private val RE_EP_BADGE = Regex("""(?:ep|episode)\s*(\d+)""", RegexOption.IGNORE_CASE)
         private val RE_RSC_CHUNKS = Regex("""self\.__next_f\.push\(\[1,"(.*?)"\]\)""")
         private val RE_RSC_ITEM = Regex("""\{[^{}]*"(?:slug|anime_id)"\s*:\s*"([^"]+)"[^{}]*\}""")
+        private val RE_DM_ID = Regex("""/(?:embed/)?video/([a-zA-Z0-9]+)""", RegexOption.IGNORE_CASE)
+        private val RE_DOOD_ID = Regex("""/[ed]/([a-zA-Z0-9]+)""", RegexOption.IGNORE_CASE)
+
         private val RE_LANG_INDO = Regex("""\b(indonesia|indo|bahasa)\b""", RegexOption.IGNORE_CASE)
         private val RE_LANG_ENG = Regex("""\b(english|eng)\b""", RegexOption.IGNORE_CASE)
         private val RE_LANG_MULTI = Regex("""\b(multi\s*sub|all\s*sub)\b""", RegexOption.IGNORE_CASE)
+        private val RE_HARDSUB = Regex("""\bhard\s*sub\b""", RegexOption.IGNORE_CASE)
+        private val RE_SOFTSUB = Regex("""\b(soft\s*sub|all\s*sub|multi\s*sub)\b""", RegexOption.IGNORE_CASE)
+
         private val RE_RES_CLEAN = Regex("""\b\d{3,4}p\b""", RegexOption.IGNORE_CASE)
         private val RE_4K_CLEAN = Regex("""\b4k\b""", RegexOption.IGNORE_CASE)
         private val RE_SQUARE_CLEAN = Regex("""\[.*?]""")
         private val RE_ROUND_CLEAN = Regex("""\(.*?\)""")
         private val RE_ANGLE_CLEAN = Regex("""《.*?》""")
+
+        private val DEAD_HOST_MARKERS = listOf(
+            "gdriveplayer.to",
+            "fembed.com",
+            "feurl.com",
+            "play.d.tube"
+        )
+
+        private val DOOD_HOST_MARKERS = listOf(
+            "dood.",
+            "d000d.",
+            "d0000d.",
+            "ds2play.",
+            "my3cloud."
+        )
     }
 
     override val mainPage = mainPageOf(
-        "$mainUrl/latest" to "Latest Releases",
-        "$mainUrl/popular" to "Popular Today",
-        "$mainUrl/movies" to "Popular Movies",
+        "$mainUrl/latest" to "Latest",
+        "$mainUrl/popular" to "Popular",
+        "$mainUrl/movies" to "Movies",
+        "$mainUrl/" to "Short Drama",
         "$mainUrl/hindi-stories" to "Hindi Stories",
-        "$mainUrl/english-stories" to "English Stories",
-        "$mainUrl/" to "Short Drama"
+        "$mainUrl/english-stories" to "English Stories"
     )
 
     private fun webViewCookies(): String =
@@ -95,6 +117,9 @@ class AnimeKillProvider : MainAPI() {
         val ck = webViewCookies()
         if (ck.isNotBlank()) put("Cookie", ck)
     }
+
+    private fun cleanHtmlText(raw: String?): String =
+        raw?.let { Jsoup.parse(it).text() }.orEmpty().trim()
 
     private fun normalizePoster(raw: String?): String? {
         val src = raw?.trim().orEmpty()
@@ -130,9 +155,10 @@ class AnimeKillProvider : MainAPI() {
         val href = fixUrl(a.attr("href"))
         if (href.isBlank()) return null
 
-        val title = a.selectFirst("h3")?.text()?.trim()
-            ?.ifEmpty { a.selectFirst("img")?.attr("alt")?.removePrefix("Watch ")?.substringBefore(" English Subbed")?.trim() }
+        val rawTitle = a.selectFirst("h3")?.text()?.trim()
+            ?.ifEmpty { a.selectFirst("img")?.attr("alt")?.removePrefix("Watch ")?.substringBefore(" English Subbed")?.substringBefore(" on AnimeKill")?.trim() }
             ?: a.attr("title").trim()
+        val title = cleanHtmlText(rawTitle)
         if (title.isEmpty()) return null
 
         val img = a.selectFirst("img")
@@ -163,34 +189,76 @@ class AnimeKillProvider : MainAPI() {
 
     private fun parseAllCards(doc: Document): List<SearchResponse> {
         val cards = doc.select("a.group[href*='-episode-'], a.group[href^='/anime/']")
-            .ifEmpty { doc.select("a[href*='-episode-']").filter { it.selectFirst("h3") != null } }
+            .ifEmpty {
+                doc.select("a[href*='-episode-'], a[href^='/anime/']")
+                    .filter { it.selectFirst("h3") != null || it.selectFirst("img") != null }
+            }
         return cards
             .distinctBy { it.attr("href") }
             .mapNotNull { parseCard(it) }
     }
 
+    private fun parseRscCards(html: String, queryFilter: String? = null): List<SearchResponse> {
+        val rsc = extractRscStream(html)
+        if (rsc.isEmpty()) return emptyList()
+
+        val hits = mutableListOf<SearchResponse>()
+        for (m in RE_RSC_ITEM.findAll(rsc)) {
+            val rawObj = m.value
+            val slug = m.groupValues[1]
+            val title = cleanHtmlText(Regex(""""name"\s*:\s*"([^"]+)"""").find(rawObj)?.groupValues?.get(1))
+            if (title.isEmpty()) continue
+            if (!queryFilter.isNullOrBlank() && !title.contains(queryFilter, ignoreCase = true)) continue
+
+            val epNum = Regex(""""episode_number"\s*:\s*(\d+)""").find(rawObj)?.groupValues?.get(1)?.toIntOrNull() ?: 1
+            val poster = Regex(""""(?:small_poster|large_poster)"\s*:\s*"([^"]+)"""").find(rawObj)?.groupValues?.get(1)
+            val epUrl = Regex(""""episode_url"\s*:\s*"([^"]+)"""").find(rawObj)?.groupValues?.get(1)
+                ?.takeIf { it.isNotBlank() }
+                ?.let { fixUrl(it) }
+                ?: fixUrl("/$slug-episode-$epNum")
+
+            hits += newAnimeSearchResponse(title, epUrl, TvType.Anime) {
+                this.posterUrl = normalizePoster(poster)
+                if (epNum > 0) addSub(epNum)
+            }
+        }
+        return hits.distinctBy { it.url }
+    }
+
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val pageUrl = when {
-            request.name == "Short Drama" -> request.data
-            page <= 1 -> request.data
-            else -> "${request.data}?page=$page"
+        if (page > 1 && request.name in setOf("Movies", "Short Drama")) {
+            return newHomePageResponse(request.name, emptyList(), false)
         }
 
+        val pageUrl = if (page <= 1) request.data else "${request.data}?page=$page"
         AnimeKillLogger.d("[MainPage] Fetching '${request.name}' page=$page url=$pageUrl")
-        val doc = withTimeoutOrNull(NETWORK_TIMEOUT_MS) {
-            runCatching { app.get(pageUrl, headers = htmlHeaders()).document }.getOrNull()
-        } ?: return newHomePageResponse(request.name, emptyList(), false)
 
-        val items = if (request.name == "Short Drama") {
-            parseCardsFromSection(doc, "Short Drama")
-        } else {
-            parseAllCards(doc)
+        val response = withTimeoutOrNull(NETWORK_TIMEOUT_MS) {
+            runCatching { app.get(pageUrl, headers = htmlHeaders()) }.getOrNull()
+        }
+        val doc = response?.document
+
+        var items = when {
+            doc == null -> emptyList()
+            request.name == "Short Drama" -> parseCardsFromSection(doc, "Short Drama")
+            else -> parseAllCards(doc).ifEmpty { parseRscCards(response.text) }
         }
 
-        val hasNext = request.name != "Short Drama" && items.isNotEmpty() && (
-            doc.select("a[href*='page=${page + 1}'], button:contains(Next), a:contains(Next)").isNotEmpty() ||
-                items.size >= 12
-            )
+        // Fallback to homepage "Latest Releases" section if /latest returns 0 items (e.g. transient CF throttling)
+        if (items.isEmpty() && request.name == "Latest" && page == 1) {
+            AnimeKillLogger.w("[MainPage] /latest returned 0 items (code=${response?.code}), falling back to homepage Latest Releases")
+            val homeRes = withTimeoutOrNull(NETWORK_TIMEOUT_MS) {
+                runCatching { app.get("$mainUrl/", headers = htmlHeaders()) }.getOrNull()
+            }
+            if (homeRes != null) {
+                items = parseCardsFromSection(homeRes.document, "Latest Releases")
+                    .ifEmpty { parseAllCards(homeRes.document) }
+                    .ifEmpty { parseRscCards(homeRes.text) }
+            }
+        }
+
+        val hasNextLink = doc?.select("a[href*='page=${page + 1}']")?.isNotEmpty() == true
+        val hasNext = hasNextLink && items.isNotEmpty()
 
         AnimeKillLogger.d("[MainPage] '${request.name}' page=$page -> ${items.size} items, hasNext=$hasNext")
         return newHomePageResponse(request.name, items, hasNext)
@@ -251,26 +319,10 @@ class AnimeKillProvider : MainAPI() {
                 return domHits.distinctBy { it.url }
             }
 
-            val rsc = extractRscStream(res.text)
-            if (rsc.isNotEmpty()) {
-                val rscHits = mutableListOf<SearchResponse>()
-                for (m in RE_RSC_ITEM.findAll(rsc)) {
-                    val rawObj = m.value
-                    val slug = m.groupValues[1]
-                    val title = Regex(""""name"\s*:\s*"([^"]+)"""").find(rawObj)?.groupValues?.get(1).orEmpty()
-                    if (title.isEmpty() || !title.contains(q, ignoreCase = true)) continue
-                    val epNum = Regex(""""episode_number"\s*:\s*(\d+)""").find(rawObj)?.groupValues?.get(1)?.toIntOrNull() ?: 1
-                    val poster = Regex(""""(?:large_poster|small_poster)"\s*:\s*"([^"]+)"""").find(rawObj)?.groupValues?.get(1)
-                    val targetUrl = fixUrl("/anime/$slug")
-                    rscHits += newAnimeSearchResponse(title, targetUrl, TvType.Anime) {
-                        this.posterUrl = normalizePoster(poster)
-                        if (epNum > 0) addSub(epNum)
-                    }
-                }
-                if (rscHits.isNotEmpty()) {
-                    AnimeKillLogger.d("[Search] RSC hits=${rscHits.size}")
-                    return rscHits.distinctBy { it.url }
-                }
+            val rscHits = parseRscCards(res.text, q)
+            if (rscHits.isNotEmpty()) {
+                AnimeKillLogger.d("[Search] RSC hits=${rscHits.size}")
+                return rscHits
             }
         }
 
@@ -310,20 +362,23 @@ class AnimeKillProvider : MainAPI() {
             ?: doc.selectFirst("#anime-info-title")?.text()?.trim()
             ?: doc.selectFirst("h1")?.text()?.trim()
             ?: resolvedSlug.replace('-', ' ')
-        val title = rawTitle
+        val title = cleanHtmlText(rawTitle)
             .replace(Regex("""\s+(?:Episode|Ep)\s+\d+.*$""", RegexOption.IGNORE_CASE), "")
             .trim()
 
+        // Prefer small_poster (/poster/<slug>.webp) because -hd.webp occasionally returns HTTP 502
         val poster = normalizePoster(
-            animeJson?.optString("large_poster", "")?.takeIf { it.isNotBlank() }
-                ?: animeJson?.optString("small_poster", "")?.takeIf { it.isNotBlank() }
+            animeJson?.optString("small_poster", "")?.takeIf { it.isNotBlank() }
+                ?: animeJson?.optString("large_poster", "")?.takeIf { it.isNotBlank() }
                 ?: doc.selectFirst("meta[property='og:image']")?.attr("content")
-                ?: "/poster/$resolvedSlug-hd.webp"
+                ?: "/poster/$resolvedSlug.webp"
         )
 
-        val description = animeJson?.optString("description", "")?.takeIf { it.isNotBlank() }
-            ?: doc.selectFirst("#synopsis-block p")?.text()?.trim()
-            ?: doc.selectFirst("meta[name='description']")?.attr("content")?.trim()
+        val description = cleanHtmlText(
+            animeJson?.optString("description", "")?.takeIf { it.isNotBlank() }
+                ?: doc.selectFirst("#synopsis-block p")?.text()?.trim()
+                ?: doc.selectFirst("meta[name='description']")?.attr("content")?.trim()
+        ).ifEmpty { null }
 
         val genres = buildList {
             val gArr = animeJson?.optJSONArray("genres")
@@ -349,14 +404,13 @@ class AnimeKillProvider : MainAPI() {
             else -> null
         }
 
-        // 1. Parse exact episodeList from RSC WatchSection "anime" prop if available
         val episodesMap = sortedMapOf<Int, Episode>()
         val epArray = animeJson?.optJSONArray("episodeList")
         if (epArray != null) {
             for (i in 0 until epArray.length()) {
                 val epObj = epArray.optJSONObject(i) ?: continue
                 val epNum = epObj.optInt("number", i + 1).takeIf { it > 0 } ?: (i + 1)
-                val epTitle = epObj.optString("title", "Episode $epNum").ifBlank { "Episode $epNum" }
+                val epTitle = cleanHtmlText(epObj.optString("title", "Episode $epNum")).ifBlank { "Episode $epNum" }
                 val epPath = epObj.optString("url", "/$resolvedSlug-episode-$epNum")
                 val epPageUrl = fixUrl(epPath)
                 val host = epObj.optString("video_host", "").trim()
@@ -370,7 +424,6 @@ class AnimeKillProvider : MainAPI() {
             }
         }
 
-        // 2. Fallback / supplement from DOM episode sidebar or max_episode_number
         if (episodesMap.isEmpty()) {
             val epNumbers = sortedSetOf<Int>()
             if (currentEp > 0) epNumbers.add(currentEp)
@@ -395,7 +448,7 @@ class AnimeKillProvider : MainAPI() {
         }
 
         val recommendations = doc.select("a[href^='/anime/']").mapNotNull { a ->
-            val recTitle = a.selectFirst("div.text-xs.font-semibold")?.text()?.trim().orEmpty()
+            val recTitle = cleanHtmlText(a.selectFirst("div.text-xs.font-semibold")?.text())
             if (recTitle.isEmpty()) return@mapNotNull null
             val recHref = fixUrl(a.attr("href"))
             if (recHref.endsWith("/$resolvedSlug")) return@mapNotNull null
@@ -430,8 +483,15 @@ class AnimeKillProvider : MainAPI() {
             else -> ""
         }
 
+        val subTypeTag = when {
+            RE_HARDSUB.containsMatchIn(rawServerName) -> "Hardsub"
+            RE_SOFTSUB.containsMatchIn(rawServerName) -> "Softsub"
+            else -> ""
+        }
+
         var hostLabel = link.source
             .replace("GeoDailymotion", "Dailymotion", ignoreCase = true)
+            .replace("OkRu", "Ok.ru", ignoreCase = true)
             .replace(RE_RES_CLEAN, "")
             .replace(RE_4K_CLEAN, "")
             .replace(RE_SQUARE_CLEAN, "")
@@ -444,15 +504,18 @@ class AnimeKillProvider : MainAPI() {
                 .substringAfter(" - ", rawServerName)
                 .replace(RE_SQUARE_CLEAN, "")
                 .replace(RE_ANGLE_CLEAN, "")
-                .replace(Regex("""\b(?:Hardsub|Indonesia|English|Dtube|Player)\b""", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("""\b(?:Hardsub|Softsub|All\s*Sub|Multi\s*Sub|Indonesia|English|Player|AX|AK)\b""", RegexOption.IGNORE_CASE), "")
                 .trim()
                 .ifEmpty { "Server" }
         }
 
+        val badgeParts = listOf(langTag, subTypeTag).filter { it.isNotEmpty() }
         return buildString {
             append(hostLabel)
-            if (langTag.isNotEmpty() && !hostLabel.contains(langTag, ignoreCase = true)) {
-                append(" [$langTag]")
+            if (badgeParts.isNotEmpty()) {
+                append(" [")
+                append(badgeParts.joinToString(" • "))
+                append("]")
             }
             if (providerPrefix.isNotEmpty() && !hostLabel.contains(providerPrefix, ignoreCase = true)) {
                 append(" ($providerPrefix)")
@@ -460,7 +523,6 @@ class AnimeKillProvider : MainAPI() {
         }.trim()
     }
 
-    @Suppress("DEPRECATION", "DEPRECATION_ERROR")
     private inner class LinkCollector(
         val scope: CoroutineScope,
         private val subtitleCallback: (SubtitleFile) -> Unit,
@@ -490,11 +552,11 @@ class AnimeKillProvider : MainAPI() {
                     link.source,
                     cleanName,
                     link.url,
-                    link.type ?: ExtractorLinkType.VIDEO
+                    link.type
                 ) {
                     this.referer = link.referer
                     this.quality = link.quality
-                    if (link.headers != null) this.headers = link.headers!!
+                    this.headers = link.headers
                     this.extractorData = link.extractorData
                 }
                 synchronized(linkLock) {
@@ -504,7 +566,6 @@ class AnimeKillProvider : MainAPI() {
         }
     }
 
-    @Suppress("DEPRECATION", "DEPRECATION_ERROR")
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -528,17 +589,26 @@ class AnimeKillProvider : MainAPI() {
         }.orEmpty()
 
         val parsed = tryParseJson<ParserApiResponse>(rawJson)
-        val servers = parsed?.data.orEmpty()
+        val rawServers = parsed?.data.orEmpty()
             .filter { !it.decodeUrl.isNullOrBlank() }
             .distinctBy { it.decodeUrl!!.trim() }
-            .toMutableList()
+
+        val servers = rawServers.filterNot { item ->
+            val u = item.decodeUrl!!.trim().lowercase()
+            val isDead = DEAD_HOST_MARKERS.any { u.contains(it) } &&
+                !u.contains(".m3u8") && !u.contains(".mp4")
+            if (isDead) {
+                AnimeKillLogger.d("[LoadLinks] Skipping unsupported/dead host: ${item.serverName} -> $u")
+            }
+            isDead
+        }.toMutableList()
 
         if (servers.isEmpty() && fallbackEmbed.isNotEmpty()) {
             AnimeKillLogger.d("[LoadLinks] API empty, using RSC fallback embed: $fallbackEmbed")
             servers += ParserServerItem(serverName = "Default [ENGLISH]", decodeUrl = fallbackEmbed)
         }
 
-        AnimeKillLogger.d("[LoadLinks] Total servers=${servers.size} for $slug ep=$epNum")
+        AnimeKillLogger.d("[LoadLinks] Active servers=${servers.size} (raw=${rawServers.size}) for $slug ep=$epNum")
         if (servers.isEmpty()) return false
 
         val semaphore = Semaphore(MAX_CONCURRENT_SOURCES)
@@ -560,54 +630,83 @@ class AnimeKillProvider : MainAPI() {
         }
     }
 
-    @Suppress("DEPRECATION", "DEPRECATION_ERROR")
     private suspend fun resolveServerEmbed(
         serverName: String,
         embedUrl: String,
         refererUrl: String,
         collector: LinkCollector
     ) {
+        val emittedForServer = AtomicBoolean(false)
         val subCallback: (SubtitleFile) -> Unit = { collector.emitSubtitle(it) }
-        val linkCallback: (ExtractorLink) -> Unit = { link -> collector.emit(link, serverName) }
+        val linkCallback: (ExtractorLink) -> Unit = { link ->
+            emittedForServer.set(true)
+            collector.emit(link, serverName)
+        }
 
         try {
             when {
+                embedUrl.contains("ok.ru", ignoreCase = true) ||
+                    embedUrl.contains("odnoklassniki.ru", ignoreCase = true) -> {
+                    AnimeKillLogger.d("[Resolve] Ok.ru ($serverName) -> $embedUrl")
+                    withTimeoutOrNull(EXTRACTOR_TIMEOUT_MS) {
+                        AnimeKillOkRuExtractor().getUrl(embedUrl, refererUrl, subCallback, linkCallback)
+                    }
+                }
+
                 embedUrl.contains("rumble.com", ignoreCase = true) -> {
-                    AnimeKillLogger.d("[Resolve] Rumble -> $embedUrl")
+                    AnimeKillLogger.d("[Resolve] Rumble ($serverName) -> $embedUrl")
                     withTimeoutOrNull(EXTRACTOR_TIMEOUT_MS) {
                         AnimeKillRumbleExtractor().getUrl(embedUrl, refererUrl, subCallback, linkCallback)
                     }
                 }
 
                 embedUrl.contains("odysee.com", ignoreCase = true) -> {
-                    AnimeKillLogger.d("[Resolve] Odysee -> $embedUrl")
+                    AnimeKillLogger.d("[Resolve] Odysee ($serverName) -> $embedUrl")
                     withTimeoutOrNull(EXTRACTOR_TIMEOUT_MS) {
                         AnimeKillOdyseeExtractor().getUrl(embedUrl, refererUrl, subCallback, linkCallback)
                     }
                 }
 
                 embedUrl.contains("dailymotion.com", ignoreCase = true) -> {
-                    val normalizedDm = embedUrl.replace("/embed/video/", "/video/")
-                    AnimeKillLogger.d("[Resolve] Dailymotion -> $normalizedDm")
+                    val dmId = RE_DM_ID.find(embedUrl)?.groupValues?.get(1)
+                    val normalizedDm = if (dmId != null) {
+                        "https://www.dailymotion.com/video/$dmId"
+                    } else {
+                        embedUrl.substringBefore("?").replace("/embed/video/", "/video/")
+                    }
+                    AnimeKillLogger.d("[Resolve] Dailymotion ($serverName) -> $normalizedDm")
                     withTimeoutOrNull(EXTRACTOR_TIMEOUT_MS) {
                         loadExtractor(normalizedDm, mainUrl, subCallback, linkCallback)
                     }
                 }
 
-                embedUrl.contains("play.d.tube", ignoreCase = true) -> {
-                    if (embedUrl.contains(".m3u8", ignoreCase = true) || embedUrl.contains(".mp4", ignoreCase = true)) {
-                        withTimeoutOrNull(EXTRACTOR_TIMEOUT_MS) {
-                            loadExtractor(embedUrl, refererUrl, subCallback, linkCallback)
+                DOOD_HOST_MARKERS.any { embedUrl.contains(it, ignoreCase = true) } -> {
+                    AnimeKillLogger.d("[Resolve] Dood ($serverName) -> $embedUrl")
+                    withTimeoutOrNull(EXTRACTOR_TIMEOUT_MS) {
+                        loadExtractor(embedUrl, refererUrl, subCallback, linkCallback)
+                    }
+                    if (!emittedForServer.get()) {
+                        val doodId = RE_DOOD_ID.find(embedUrl)?.groupValues?.get(1)
+                        if (doodId != null) {
+                            val normalizedDood = "https://dood.la/e/$doodId"
+                            AnimeKillLogger.d("[Resolve] Dood mirror fallback -> $normalizedDood")
+                            withTimeoutOrNull(EXTRACTOR_TIMEOUT_MS) {
+                                loadExtractor(normalizedDood, refererUrl, subCallback, linkCallback)
+                            }
                         }
                     }
                 }
 
                 embedUrl.startsWith("http") -> {
-                    AnimeKillLogger.d("[Resolve] Generic Extractor -> $embedUrl")
+                    AnimeKillLogger.d("[Resolve] Generic Extractor ($serverName) -> $embedUrl")
                     withTimeoutOrNull(EXTRACTOR_TIMEOUT_MS) {
                         loadExtractor(embedUrl, refererUrl, subCallback, linkCallback)
                     }
                 }
+            }
+
+            if (!emittedForServer.get()) {
+                AnimeKillLogger.w("[Resolve] 0 links from '$serverName' -> $embedUrl")
             }
         } catch (ce: CancellationException) {
             throw ce
