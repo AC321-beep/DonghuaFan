@@ -23,6 +23,32 @@ import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
+data class AnimeListApiResponse(
+    @JsonProperty("data") val data: AnimeListPageData? = null
+)
+
+data class AnimeListPageData(
+    @JsonProperty("category") val category: String? = null,
+    @JsonProperty("page") val page: Int? = null,
+    @JsonProperty("limit") val limit: Int? = null,
+    @JsonProperty("total") val total: Int? = null,
+    @JsonProperty("total_pages") val totalPages: Int? = null,
+    @JsonProperty("has_next") val hasNext: Boolean? = null,
+    @JsonProperty("results") val results: List<AnimeListItem>? = null
+)
+
+data class AnimeListItem(
+    @JsonProperty("anime_id") val animeId: String? = null,
+    @JsonProperty("slug") val slug: String? = null,
+    @JsonProperty("title") val title: String? = null,
+    @JsonProperty("small_poster") val smallPoster: String? = null,
+    @JsonProperty("large_poster") val largePoster: String? = null,
+    @JsonProperty("poster_proxy") val posterProxy: String? = null,
+    @JsonProperty("anime_type") val animeType: String? = null,
+    @JsonProperty("episode_number") val episodeNumber: Int? = null,
+    @JsonProperty("episode_url") val episodeUrl: String? = null
+)
+
 data class ParserApiResponse(
     @JsonProperty("data") val data: List<ParserServerItem>? = null
 )
@@ -46,6 +72,7 @@ class AnimeKillProvider : MainAPI() {
         private const val NETWORK_TIMEOUT_MS = 14_000L
         private const val EXTRACTOR_TIMEOUT_MS = 15_000L
         private const val MAX_CONCURRENT_SOURCES = 4
+        private const val PAGE_LIMIT = 24
 
         private val RE_EP_SLUG = Regex("""^(.*?)-episode-(\d+)(?:[/?#].*)?$""", RegexOption.IGNORE_CASE)
         private val RE_ANIME_PATH = Regex("""^anime/([^/?#]+)(?:[/?#].*)?$""", RegexOption.IGNORE_CASE)
@@ -84,13 +111,22 @@ class AnimeKillProvider : MainAPI() {
     }
 
     override val mainPage = mainPageOf(
-        "$mainUrl/latest" to "Latest",
-        "$mainUrl/popular" to "Popular",
-        "$mainUrl/movies" to "Movies",
-        "$mainUrl/" to "Short Drama",
-        "$mainUrl/hindi-stories" to "Hindi Stories",
-        "$mainUrl/english-stories" to "English Stories"
+        "latest_release" to "Latest",
+        "popular_today" to "Popular",
+        "popular_movies" to "Movies",
+        "short_drama" to "Short Drama",
+        "hindi_stories" to "Hindi Stories",
+        "english_stories" to "English Stories"
     )
+
+    private fun categoryReferer(category: String): String = when (category) {
+        "latest_release" -> "$mainUrl/latest"
+        "popular_today" -> "$mainUrl/popular"
+        "popular_movies" -> "$mainUrl/movies"
+        "hindi_stories" -> "$mainUrl/hindi-stories"
+        "english_stories" -> "$mainUrl/english-stories"
+        else -> "$mainUrl/"
+    }
 
     private fun webViewCookies(): String =
         runCatching { CookieManager.getInstance()?.getCookie(mainUrl) }.getOrNull().orEmpty()
@@ -149,6 +185,32 @@ class AnimeKillProvider : MainAPI() {
             return slug to ep
         }
         return path to 1
+    }
+
+    private fun AnimeListItem.toSearchResponse(): SearchResponse? {
+        val cleanTitle = cleanHtmlText(title)
+        if (cleanTitle.isEmpty()) return null
+
+        val itemSlug = slug?.trim().orEmpty().ifEmpty { animeId?.trim().orEmpty() }
+        val epNum = episodeNumber?.takeIf { it > 0 }
+        val rawHref = episodeUrl?.trim().orEmpty().ifEmpty {
+            when {
+                itemSlug.isNotEmpty() && epNum != null -> "/$itemSlug-episode-$epNum"
+                itemSlug.isNotEmpty() -> "/anime/$itemSlug"
+                else -> ""
+            }
+        }
+        val href = fixUrl(rawHref)
+        if (href.isBlank()) return null
+
+        val rawPoster = posterProxy?.takeIf { it.isNotBlank() }
+            ?: smallPoster?.takeIf { it.isNotBlank() }
+            ?: largePoster?.takeIf { it.isNotBlank() }
+
+        return newAnimeSearchResponse(cleanTitle, href, TvType.Anime) {
+            this.posterUrl = normalizePoster(rawPoster)
+            if (epNum != null) addSub(epNum)
+        }
     }
 
     private fun parseCard(a: Element): SearchResponse? {
@@ -212,12 +274,12 @@ class AnimeKillProvider : MainAPI() {
         for (m in RE_RSC_ITEM.findAll(rsc)) {
             val rawObj = m.value
             val slug = m.groupValues[1]
-            val title = cleanHtmlText(Regex(""""name"\s*:\s*"([^"]+)"""").find(rawObj)?.groupValues?.get(1))
+            val title = cleanHtmlText(Regex(""""(?:title|name)"\s*:\s*"([^"]+)"""").find(rawObj)?.groupValues?.get(1))
             if (title.isEmpty()) continue
             if (!queryFilter.isNullOrBlank() && !title.contains(queryFilter, ignoreCase = true)) continue
 
             val epNum = Regex(""""episode_number"\s*:\s*(\d+)""").find(rawObj)?.groupValues?.get(1)?.toIntOrNull() ?: 1
-            val poster = Regex(""""(?:small_poster|large_poster)"\s*:\s*"([^"]+)"""").find(rawObj)?.groupValues?.get(1)
+            val poster = Regex(""""(?:poster_proxy|small_poster|large_poster)"\s*:\s*"([^"]+)"""").find(rawObj)?.groupValues?.get(1)
             val epUrl = Regex(""""episode_url"\s*:\s*"([^"]+)"""").find(rawObj)?.groupValues?.get(1)
                 ?.takeIf { it.isNotBlank() }
                 ?.let { fixUrl(it) }
@@ -232,40 +294,69 @@ class AnimeKillProvider : MainAPI() {
     }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        if (page > 1 && request.name in setOf("Movies", "Short Drama")) {
-            return newHomePageResponse(request.name, emptyList(), false)
-        }
+        val category = request.data.trim()
 
-        val pageUrl = if (page <= 1) request.data else "${request.data}?page=$page"
-        AnimeKillLogger.d("[MainPage] Fetching '${request.name}' page=$page url=$pageUrl")
-
-        val response = withTimeoutOrNull(NETWORK_TIMEOUT_MS) {
-            runCatching { app.get(pageUrl, headers = htmlHeaders()) }.getOrNull()
-        }
-        val doc = response?.document
-
-        var items = when {
-            doc == null -> emptyList()
-            request.name == "Short Drama" -> parseCardsFromSection(doc, "Short Drama")
-            else -> parseAllCards(doc).ifEmpty { parseRscCards(response.text) }
-        }
-
-        if (items.isEmpty() && request.name == "Latest" && page == 1) {
-            AnimeKillLogger.w("[MainPage] /latest returned 0 items (code=${response?.code}), falling back to homepage Latest Releases")
+        if (category == "short_drama") {
+            if (page > 1) {
+                return newHomePageResponse(request.name, emptyList(), false)
+            }
+            val homeUrl = "$mainUrl/"
+            AnimeKillLogger.d("[MainPage] Fetching '${request.name}' page=$page url=$homeUrl")
             val homeRes = withTimeoutOrNull(NETWORK_TIMEOUT_MS) {
-                runCatching { app.get("$mainUrl/", headers = htmlHeaders()) }.getOrNull()
+                runCatching { app.get(homeUrl, headers = htmlHeaders()) }.getOrNull()
             }
-            if (homeRes != null) {
-                items = parseCardsFromSection(homeRes.document, "Latest Releases")
-                    .ifEmpty { parseAllCards(homeRes.document) }
-                    .ifEmpty { parseRscCards(homeRes.text) }
+            val items = homeRes?.document?.let { parseCardsFromSection(it, "Short Drama") }.orEmpty()
+            AnimeKillLogger.d("[MainPage] '${request.name}' page=$page -> ${items.size} items, hasNext=false")
+            return newHomePageResponse(request.name, items, false)
+        }
+
+        val refererUrl = categoryReferer(category)
+        val encodedCat = URLEncoder.encode(category, "UTF-8")
+        val apiUrl = "$mainUrl/api/data/anime-list?category=$encodedCat&page=$page&limit=$PAGE_LIMIT"
+        AnimeKillLogger.d("[MainPage] Fetching '${request.name}' page=$page url=$apiUrl")
+
+        val rawJson = withTimeoutOrNull(NETWORK_TIMEOUT_MS) {
+            runCatching { app.get(apiUrl, headers = apiHeaders(refererUrl)).text }.getOrNull()
+        }.orEmpty()
+
+        val pageData = tryParseJson<AnimeListApiResponse>(rawJson)?.data
+        var items = pageData?.results.orEmpty()
+            .mapNotNull { it.toSearchResponse() }
+            .distinctBy { it.url }
+
+        var hasNext = when {
+            items.isEmpty() -> false
+            pageData?.hasNext != null -> pageData.hasNext
+            pageData?.totalPages != null -> page < pageData.totalPages
+            else -> items.size >= PAGE_LIMIT
+        }
+
+        if (items.isEmpty() && page == 1) {
+            AnimeKillLogger.w("[MainPage] API returned 0 items for '${request.name}', falling back to HTML: $refererUrl")
+            val htmlRes = withTimeoutOrNull(NETWORK_TIMEOUT_MS) {
+                runCatching { app.get(refererUrl, headers = htmlHeaders()) }.getOrNull()
+            }
+            if (htmlRes != null) {
+                items = parseAllCards(htmlRes.document).ifEmpty { parseRscCards(htmlRes.text) }
+                if (items.isEmpty() && category == "latest_release") {
+                    val homeRes = withTimeoutOrNull(NETWORK_TIMEOUT_MS) {
+                        runCatching { app.get("$mainUrl/", headers = htmlHeaders()) }.getOrNull()
+                    }
+                    if (homeRes != null) {
+                        items = parseCardsFromSection(homeRes.document, "Latest Releases")
+                            .ifEmpty { parseAllCards(homeRes.document) }
+                            .ifEmpty { parseRscCards(homeRes.text) }
+                    }
+                }
+                val totalPagesMatch = Regex(""""totalPages"\s*:\s*(\d+)""").find(extractRscStream(htmlRes.text))
+                    ?.groupValues?.get(1)?.toIntOrNull()
+                hasNext = totalPagesMatch != null && page < totalPagesMatch && items.isNotEmpty()
             }
         }
 
-        val hasNextLink = doc?.select("a[href*='page=${page + 1}']")?.isNotEmpty() == true
-        val hasNext = hasNextLink && items.isNotEmpty()
-
-        AnimeKillLogger.d("[MainPage] '${request.name}' page=$page -> ${items.size} items, hasNext=$hasNext")
+        AnimeKillLogger.d(
+            "[MainPage] '${request.name}' page=$page -> ${items.size} items, hasNext=$hasNext (totalPages=${pageData?.totalPages})"
+        )
         return newHomePageResponse(request.name, items, hasNext)
     }
 
@@ -607,7 +698,7 @@ class AnimeKillProvider : MainAPI() {
             isDead
         }.toMutableList()
 
-      if (servers.isEmpty() && fallbackEmbed.isNotEmpty()) {
+        if (servers.isEmpty() && fallbackEmbed.isNotEmpty()) {
             AnimeKillLogger.d("[LoadLinks] API empty, using RSC fallback embed: $fallbackEmbed")
             servers += ParserServerItem(serverName = "Default", decodeUrl = fallbackEmbed)
         }
