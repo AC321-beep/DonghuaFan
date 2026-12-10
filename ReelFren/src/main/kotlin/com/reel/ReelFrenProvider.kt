@@ -14,11 +14,12 @@ import com.lagradost.cloudstream3.newHomePageResponse
 import com.lagradost.cloudstream3.newMovieLoadResponse
 import com.lagradost.cloudstream3.newMovieSearchResponse
 import com.lagradost.cloudstream3.newTvSeriesLoadResponse
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -26,7 +27,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicInteger
 
 class ReelFrenProvider : MainAPI() {
     override var name = "ReelFren"
@@ -46,12 +48,14 @@ class ReelFrenProvider : MainAPI() {
 
     companion object {
         private const val CACHE_EXPIRY_MS = 10 * 60 * 1000L
+        private const val SEARCH_TIMEOUT_MS = 7_000L
 
         @Volatile private var searchCache: SearchCache? = null
         @Volatile private var bgSearchJob: Job? = null
 
         private val bgSearchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         private val homeSemaphore = Semaphore(4)
+        private val searchSemaphore = Semaphore(4)
     }
 
     override val mainPage
@@ -107,6 +111,7 @@ class ReelFrenProvider : MainAPI() {
         val now = System.currentTimeMillis()
         val cached = searchCache
         if (cached != null && cached.query == cleanQuery && cached.results.isNotEmpty() && (now - cached.timestampMs) < CACHE_EXPIRY_MS) {
+            ReelFrenLog.d("Provider.search", "Returning ${cached.results.size} cached results for '$cleanQuery'")
             return cached.results
         }
 
@@ -116,59 +121,84 @@ class ReelFrenProvider : MainAPI() {
         bgSearchJob?.cancel()
         searchCache = SearchCache(cleanQuery, emptyList(), now)
 
-        val primaryProviders = activeProviders.take(3)
-        val secondaryProviders = activeProviders.drop(3)
-        val fastResults = mutableListOf<SearchResponse>()
+        val collectorLock = Any()
+        val collected = mutableListOf<SearchResponse>()
+        val completedCount = AtomicInteger(0)
+        val totalProviders = activeProviders.size
+        val allDone = CompletableDeferred<Unit>()
+        val startedAtMs = System.currentTimeMillis()
 
-        coroutineScope {
-            val primarySearches = primaryProviders.map { slug ->
-                async {
-                    val items = runCatching { ReelFrenClient.search(slug, cleanQuery) }.getOrDefault(emptyList())
-                    items.mapNotNull { item ->
-                        if (item.id.isEmpty() || item.title.isEmpty()) return@mapNotNull null
-                        val actualSlug = item.provider.ifEmpty { slug }
-                        newMovieSearchResponse(item.title, ReelFrenUrl.page(actualSlug, item.id), TvType.AsianDrama) {
-                            this.posterUrl = ReelFrenClient.absUrl(item.cover).takeIf { it.isNotBlank() }
-                            this.posterHeaders = ReelFrenClient.posterHeaders(this.posterUrl)
+        ReelFrenLog.d(
+            "Provider.search",
+            "Starting concurrent search for '$cleanQuery' across $totalProviders providers (concurrency=4, timeout=${SEARCH_TIMEOUT_MS}ms)"
+        )
+
+        bgSearchJob = bgSearchScope.launch {
+            try {
+                coroutineScope {
+                    activeProviders.forEach { slug ->
+                        launch {
+                            val mapped = searchSemaphore.withPermit {
+                                val items = try {
+                                    ReelFrenClient.search(slug, cleanQuery)
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (e: Exception) {
+                                    ReelFrenLog.t("Provider.search", e)
+                                    emptyList()
+                                }
+                                items.mapNotNull { item ->
+                                    if (item.id.isEmpty() || item.title.isEmpty()) return@mapNotNull null
+                                    val actualSlug = item.provider.ifEmpty { slug }
+                                    newMovieSearchResponse(item.title, ReelFrenUrl.page(actualSlug, item.id), TvType.AsianDrama) {
+                                        this.posterUrl = ReelFrenClient.absUrl(item.cover).takeIf { it.isNotBlank() }
+                                        this.posterHeaders = ReelFrenClient.posterHeaders(this.posterUrl)
+                                    }
+                                }
+                            }
+
+                            val doneNow = completedCount.incrementAndGet()
+                            if (mapped.isNotEmpty()) {
+                                val snapshot = synchronized(collectorLock) {
+                                    collected.addAll(mapped)
+                                    collected.distinctBy { it.url }
+                                }
+                                if (searchCache?.query == cleanQuery) {
+                                    searchCache = SearchCache(cleanQuery, snapshot, System.currentTimeMillis())
+                                }
+                            }
+                            ReelFrenLog.d("Provider.search", "Completed $doneNow/$totalProviders slug=$slug hits=${mapped.size}")
                         }
                     }
                 }
-            }
-            try {
-                withTimeout(10_000L) { fastResults.addAll(primarySearches.awaitAll().flatten()) }
-            } catch (e: TimeoutCancellationException) {
-                fastResults.addAll(primarySearches.filter { it.isCompleted && !it.isCancelled }.flatMap { it.getCompleted() })
-            }
-        }
-
-        val distinctFast = fastResults.distinctBy { it.url }
-        searchCache = SearchCache(cleanQuery, distinctFast, now)
-
-        bgSearchJob = bgSearchScope.launch {
-            val secondaryResults = mutableListOf<SearchResponse>()
-            for (slug in secondaryProviders) {
-                val items = runCatching { ReelFrenClient.search(slug, cleanQuery) }.getOrDefault(emptyList())
-                items.forEach { item ->
-                    if (item.id.isNotEmpty() && item.title.isNotEmpty()) {
-                        val actualSlug = item.provider.ifEmpty { slug }
-                        secondaryResults.add(
-                            newMovieSearchResponse(item.title, ReelFrenUrl.page(actualSlug, item.id), TvType.AsianDrama) {
-                                this.posterUrl = ReelFrenClient.absUrl(item.cover).takeIf { it.isNotBlank() }
-                                this.posterHeaders = ReelFrenClient.posterHeaders(this.posterUrl)
-                            }
-                        )
-                    }
+            } finally {
+                val finalSnapshot = synchronized(collectorLock) { collected.distinctBy { it.url } }
+                if (searchCache?.query == cleanQuery && finalSnapshot.isNotEmpty()) {
+                    searchCache = SearchCache(cleanQuery, finalSnapshot, System.currentTimeMillis())
                 }
-                delay(500L)
-            }
-            val allResults = (distinctFast + secondaryResults).distinctBy { it.url }
-            val current = searchCache
-            if (current == null || current.query == cleanQuery) {
-                searchCache = SearchCache(cleanQuery, allResults, System.currentTimeMillis())
+                ReelFrenLog.d(
+                    "Provider.search",
+                    "All search jobs finished for '$cleanQuery' in ${System.currentTimeMillis() - startedAtMs}ms (completed=${completedCount.get()}/$totalProviders, totalUnique=${finalSnapshot.size})"
+                )
+                allDone.complete(Unit)
             }
         }
 
-        return distinctFast
+        val finishedInTime = withTimeoutOrNull(SEARCH_TIMEOUT_MS) {
+            allDone.await()
+            true
+        } != null
+
+        val immediateResults = synchronized(collectorLock) { collected.distinctBy { it.url } }
+        if (searchCache?.query == cleanQuery && immediateResults.isNotEmpty()) {
+            searchCache = SearchCache(cleanQuery, immediateResults, System.currentTimeMillis())
+        }
+
+        ReelFrenLog.d(
+            "Provider.search",
+            "Returning ${immediateResults.size} results for '$cleanQuery' (finishedAll=$finishedInTime, completed=${completedCount.get()}/$totalProviders, elapsed=${System.currentTimeMillis() - startedAtMs}ms)"
+        )
+        return immediateResults
     }
 
     override suspend fun load(url: String): LoadResponse? {
